@@ -1,0 +1,21 @@
+# ---- 编译产物 ----
+/build/
+
+# ---- 333M 预编译依赖闭包（opencv / rknn runtime / gstreamer 1.16）----
+# 体积过大且与板子架构绑定，不入库；重刷后从 ok3588_full 备份包恢复
+/third_party/
+
+# ---- ONNX 转换调试残留（各 9.4M，与编译运行无关）----
+/check[0-9]_*.onnx
+
+# ---- 测试视频（8.3M）----
+/modelVideo/
+
+# ---- 运行期抓图 ----
+/captured_images/*
+!/captured_images/.gitkeep
+
+# ---- 编辑器 / 系统垃圾 ----
+*.swp
+*.swo
+.DS_Store

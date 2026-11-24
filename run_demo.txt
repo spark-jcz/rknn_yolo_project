@@ -1,0 +1,18 @@
+# Execute on the target RK3588 board.
+cd rknn_yolo_project
+
+# First-time dependency import and closure packaging.
+bash scripts/vendor_opencv_from_rk3588.sh
+bash scripts/build.sh
+bash scripts/collect_runtime_deps.sh
+
+# Verify the packaged aarch64 runtime and run non-hardware tests.
+bash scripts/verify_runtime_closure.sh
+ctest --test-dir build --output-on-failure
+
+# Adjust detector_config.txt before running. Examples:
+# video_source=0
+# video_source=../input.mp4
+# video_source=rtsp://user:password@host/stream
+# no_show=1
+bash scripts/run_yolo.sh

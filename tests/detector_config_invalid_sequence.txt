@@ -1,0 +1,5 @@
+model_path=models/uav.rknn
+video_source=0
+yolo_thread_num=2
+yolo_core_sequence=2
+no_show=1

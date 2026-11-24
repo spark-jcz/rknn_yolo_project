@@ -1,0 +1,43 @@
+# RKNN YOLO detector configuration.
+
+model_path=models/best_0722_fp.rknn
+# Leave empty to use the default class name: uav.
+labelName_path=models/best_0722.names.txt
+
+# OpenCV VideoCapture source: camera ID, video file, RTSP URL, or another
+# source supported by the OpenCV build on the target board.
+# video_source=/dev/video59
+# camera_width=1920
+# camera_height=1080
+# camera_backend=v4l2
+# camera_fourcc=MJPG
+# camera_fps=30
+#video_source=/home/forlinx/rknn_yolo_project/modelVideo/UEModel.mp4
+#camera_width=0
+#camera_height=0
+#camera_backend=default
+#camera_fourcc=
+#camera_fps=30
+video_source=udpsrc uri=udp://127.0.0.1:5600 buffer-size=2097152 caps="application/x-rtp,media=video,encoding-name=H264,payload=96" ! rtpjitterbuffer latency=200 ! rtph264depay ! h264parse ! mppvideodec ! videoconvert ! appsink sync=false
+camera_backend=gstreamer
+camera_width=1920
+camera_height=1080
+camera_fps=0
+no_show=0
+
+confidence_threshold=0.25
+nms_threshold=0.45
+
+# RK3588 has three NPU cores. One RKNN context is created per worker.
+yolo_thread_num=1
+yolo_core_sequence=auto
+
+# 0: show the OpenCV window; 1: inference only, suitable for headless use.
+no_show=0
+# Print lightweight status every 30 completed frames.
+debug=1
+
+# 串口输出配置
+serial_port=/dev/ttyS9
+serial_baud=115200
+serial_interval=1
