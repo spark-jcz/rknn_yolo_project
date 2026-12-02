@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(rknn_yolo_project LANGUAGES CXX)
+project(rknn_yolo_project LANGUAGES C CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -8,6 +8,8 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 include(CTest)
 find_package(Threads REQUIRED)
 
@@ -56,6 +58,8 @@ add_executable(rknn_yolo_detector
     src/rknn_yolo_infer.cpp
     src/rknn_support_utils.cpp
     src/opencv_frame_source.cpp
+    src/com_proto.c
+    src/json_lite.c
 )
 
 target_include_directories(rknn_yolo_detector PRIVATE
@@ -83,7 +87,15 @@ set_target_properties(rknn_yolo_detector PROPERTIES
     BUILD_RPATH "${BUNDLED_RPATH}"
     INSTALL_RPATH "${BUNDLED_RPATH}"
 )
-target_link_options(rknn_yolo_detector PRIVATE "-Wl,--disable-new-dtags")
+# --disable-new-dtags makes the bundled paths become DT_RPATH, which matters at
+# RUNTIME. It does nothing for the link step: DT_RPATH is not consulted when ld
+# resolves the indirect dependencies of libopencv_*.so (libprotobuf.so.17,
+# libdc1394.so.22, libIlmImf-2_3.so.24, libgdal.so.26). Those live only in the
+# bundled runtime closure, so ld needs an explicit -rpath-link.
+target_link_options(rknn_yolo_detector PRIVATE
+    "-Wl,--disable-new-dtags"
+    "-Wl,-rpath-link,${BUNDLED_RUNTIME_DIR}"
+)
 
 if(BUILD_TESTING)
     add_executable(rknn_yolo_support_tests
@@ -135,4 +147,7 @@ target_link_libraries(capture_images PRIVATE
 set_target_properties(capture_images PROPERTIES
     BUILD_RPATH "${BUNDLED_RPATH}"
     INSTALL_RPATH "${BUNDLED_RPATH}"
+)
+target_link_options(capture_images PRIVATE
+    "-Wl,-rpath-link,${BUNDLED_RUNTIME_DIR}"
 )
