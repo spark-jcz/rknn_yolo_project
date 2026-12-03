@@ -1,4 +1,5 @@
 #include "com_proto.h"
+#include "json_lite.h"
 #include "opencv_frame_source.h"
 #include "rknn_yolo_infer.h"
 #include "rknn_support_utils.h"
@@ -27,8 +28,12 @@
 #include <termios.h>
 #include <unistd.h>
 #include <poll.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <cerrno>
 #include <csignal>
+#include <cstring>
 
 static std::atomic<bool>* g_stop_flag_ptr = nullptr;
 
@@ -68,6 +73,29 @@ constexpr double kFrameHz = 13.8;
 constexpr int64_t kTargetStaleMs = 200;
 // 断流持续超过这个时长才退出进程（给守护脚本留重启入口）；0 表示永不退出
 constexpr int64_t kStreamExitMs = 60 * 1000;
+
+// ---- 航迹帧（0x02）参数 ----
+// 总控机通过 UDP 下发，报文：0x06 + uint32 LE len + UTF-8 JSON
+constexpr uint8_t kWpUdpType = 0x06;
+constexpr uint16_t kWpUdpPort = 5005;
+// 内容不变时的强制重发周期。总控机只在航迹变更时下发，但这个窗口保证
+// 飞控重启后仍能重新装订，不必等下一次航迹更新。
+constexpr int64_t kWpRepeatMs = 10 * 1000;
+// 单包上限：5 点航迹的 JSON 约 300 字节，留足余量又不吃栈
+constexpr size_t kWpRxMax = 4096;
+
+std::atomic<uint64_t> g_wp_sent{0};
+
+// FNV-1a 64：与 tx_test.c 的判定一致，用于判断航迹内容是否真的变化
+uint64_t fnv1a64(const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 
 // 无帧看门狗：stream_timeout_sec 秒未收到新帧即判定断流
 int g_stream_timeout_sec = 5;
@@ -222,6 +250,9 @@ void closeSerial();
 bool write_all(int fd, const uint8_t* data, size_t n);
 // 心跳线程：5Hz 发送 0x01 帧，status 每轮实时计算
 void heartbeatLoop(std::atomic<bool>& stop_flag);
+// 航迹线程：UDP 收总控机下发的 0x06 报文，去重后连发 3 帧 0x02。
+// 与视频链完全独立：视频断了航迹照样重发。
+void waypointLoop(std::atomic<bool>& stop_flag);
 // 检测框坐标系转换：图像左上角原点 -> 画面中心原点、y 向下为正
 com_box toComBox(const DetectionResult& det, int frame_w, int frame_h);
 void captureLoop(const OpenCvFrameSourceConfig& source_config,
@@ -336,6 +367,9 @@ int main(int argc, char** argv) {
     std::thread heartbeat_thread(heartbeatLoop, std::ref(stop_flag));
     std::cout << "[HB] 心跳线程已启动：" << (1000 / COM_HB_PERIOD_MS)
               << "Hz，status 随视频流实时变化" << std::endl;
+
+    // 航迹线程与视频链独立：即使视频源没就绪也照常收报、装订航迹
+    std::thread waypoint_thread(waypointLoop, std::ref(stop_flag));
 
     std::thread capture_thread(captureLoop,
                                std::cref(source_config),
@@ -504,9 +538,14 @@ int main(int argc, char** argv) {
     if (heartbeat_thread.joinable()) {
         heartbeat_thread.join();
     }
+    // 航迹线程也是串口写者，同样要在 closeSerial 之前收尾
+    if (waypoint_thread.joinable()) {
+        waypoint_thread.join();
+    }
 
     closeSerial();
     std::cout << "[HB] 累计发送心跳 " << g_hb_sent.load() << " 帧" << std::endl;
+    std::cout << "[WP] 累计发送航迹 " << g_wp_sent.load() << " 帧" << std::endl;
     releaseDisplay(no_show);
     return 0;
 }
@@ -1050,6 +1089,159 @@ void heartbeatLoop(std::atomic<bool>& stop_flag) {
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                     std::chrono::milliseconds(next))));
     }
+}
+
+// 持锁连发 COM_WP_BURST 帧 0x02，整段持锁保证中间不插入图像帧
+void sendWaypointBurst(uint16_t speed_cms, const com_vec3f wp[COM_WP_COUNT]) {
+    if (g_serial_fd < 0) {
+        return;
+    }
+    uint8_t frame[COM_FRAME_LEN];
+    com_pack_waypoints(frame, nowMs(), speed_cms, wp);
+    {
+        std::lock_guard<std::mutex> lock(g_wr_mutex);
+        for (int i = 0; i < COM_WP_BURST; ++i) {
+            (void)write_all(g_serial_fd, frame, COM_FRAME_LEN);
+        }
+    }
+    // 只有真正写出去了才算装订成功
+    g_status.fetch_or(COM_ST_WAYPOINT_LOADED);
+    g_wp_sent.fetch_add(COM_WP_BURST);
+}
+
+void waypointLoop(std::atomic<bool>& stop_flag) {
+    const int sock = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        std::cerr << "[WP] 创建 UDP socket 失败：" << std::strerror(errno) << std::endl;
+        return;
+    }
+    int reuse = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(kWpUdpPort);
+    if (::bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        // 端口被占绝不能影响心跳与图像帧，线程自行退出即可
+        std::cerr << "[WP] 绑定 UDP " << kWpUdpPort << " 失败：" << std::strerror(errno)
+                  << "；航迹功能不可用（心跳与图像帧不受影响）" << std::endl;
+        ::close(sock);
+        return;
+    }
+    std::cout << "[WP] 航迹接收已就绪：udp://0.0.0.0:" << kWpUdpPort
+              << "（内容不变时每 " << (kWpRepeatMs / 1000) << " 秒重发）" << std::endl;
+
+    uint64_t last_hash = 0;
+    bool have_hash = false;
+    int64_t last_send_ms = 0;
+    uint16_t speed_cms = 0;
+    com_vec3f wp[COM_WP_COUNT] = {};
+    bool have_wp = false;
+    int odd_type_pkts = 0;   // 非航迹报文才节流：第 1、21、41… 条打印
+
+    while (!stop_flag.load()) {
+        pollfd pfd{};
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        // 200ms 一跳：既能及时收报文，又让 10 秒窗的精度足够（±200ms）
+        const int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            uint8_t rx[kWpRxMax];
+            const ssize_t n = ::recv(sock, rx, sizeof(rx), 0);
+            if (n > 5) {
+                const uint8_t type = rx[0];
+                // 小端解析，不依赖主机字节序
+                const uint32_t len = static_cast<uint32_t>(rx[1]) |
+                                     (static_cast<uint32_t>(rx[2]) << 8) |
+                                     (static_cast<uint32_t>(rx[3]) << 16) |
+                                     (static_cast<uint32_t>(rx[4]) << 24);
+                const size_t avail = static_cast<size_t>(n) - 5;
+
+                if (type != kWpUdpType) {
+                    // 端口上可能被别的程序扫到，这类报文只节流不刷屏
+                    if (++odd_type_pkts % 20 == 1) {
+                        std::cerr << "[WP] 忽略非航迹报文 type=0x" << std::hex
+                                  << static_cast<int>(type) << std::dec << std::endl;
+                    }
+                } else if (len == 0 || len > avail || 5 + len >= kWpRxMax) {
+                    // 长度不符、解析失败、点数不符都是人工触发的偶发事件，
+                    // 必须每条都打印，否则连续两种错误时后一种会被静默吞掉
+                    std::cerr << "[WP] 报文长度不符：声明 " << len << " 实际 " << avail
+                              << "，丢弃" << std::endl;
+                } else {
+                    rx[5 + len] = '\0';
+                    jl_waypoints jw;
+                    char err[128];
+                    if (jl_parse_waypoints(reinterpret_cast<const char*>(&rx[5]), &jw,
+                                           err, sizeof(err)) != 0) {
+                        std::cerr << "[WP] JSON 解析失败：" << err
+                                  << "（保留上一份航迹）" << std::endl;
+                    } else if (jw.n_wp != COM_WP_COUNT) {
+                        std::cerr << "[WP] 航迹点数 " << jw.n_wp << " != "
+                                  << COM_WP_COUNT << "，拒绝本次" << std::endl;
+                    } else {
+                        double sp = jw.has_speed ? jw.speed : 2.0;
+                        if (sp < 0.0) {
+                            sp = 0.0;
+                        }
+                        // JSON 的 speed 按 m/s 解释，协议里是 cm/s
+                        const uint16_t sc = static_cast<uint16_t>(sp * 100.0 + 0.5);
+
+                        com_vec3f tmp[COM_WP_COUNT];
+                        for (int i = 0; i < COM_WP_COUNT; ++i) {
+                            tmp[i].x = static_cast<float>(jw.wp[i][0]);
+                            tmp[i].y = static_cast<float>(jw.wp[i][1]);
+                            tmp[i].z = static_cast<float>(jw.wp[i][2]);
+                        }
+
+                        // 哈希只覆盖 payload（speed + 5 点），ts 传 0 不参与
+                        uint8_t probe[COM_FRAME_LEN];
+                        com_pack_waypoints(probe, 0, sc, tmp);
+                        const uint64_t h = fnv1a64(&probe[11], COM_PAYLOAD_LEN);
+
+                        const int64_t now = nowSteadyMs();
+                        const bool changed = !have_hash || h != last_hash;
+                        if (!changed && now - last_send_ms < kWpRepeatMs) {
+                            continue;   // 内容没变且窗口内，不重复占用串口
+                        }
+
+                        last_hash = h;
+                        have_hash = true;
+                        speed_cms = sc;
+                        std::memcpy(wp, tmp, sizeof(wp));
+                        have_wp = true;
+                        last_send_ms = now;
+
+                        sendWaypointBurst(sc, tmp);
+                        std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s "
+                                  << (changed ? "航迹更新" : "内容未变，窗口到期")
+                                  << "，连发 " << COM_WP_BURST << " 帧 | speed=" << sc
+                                  << " cm/s | wp0=(" << tmp[0].x << "," << tmp[0].y << ","
+                                  << tmp[0].z << ") wp4=(" << tmp[4].x << "," << tmp[4].y
+                                  << "," << tmp[4].z << ")" << std::endl;
+                    }
+                }
+            }
+        }
+
+        // 10 秒窗：总控机不再下发时也要周期性重发，飞控重启后才能重新装订
+        if (have_wp && nowSteadyMs() - last_send_ms >= kWpRepeatMs) {
+            last_send_ms = nowSteadyMs();
+            sendWaypointBurst(speed_cms, wp);
+            std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s 内容未变，到期重发 "
+                      << COM_WP_BURST << " 帧航迹" << std::endl;
+        }
+    }
+
+    ::close(sock);
 }
 
 speed_t baudToConstant(int baud) {
