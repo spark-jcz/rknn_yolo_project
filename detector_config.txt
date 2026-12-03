@@ -39,5 +39,5 @@ debug=1
 
 # 串口输出配置
 serial_port=/dev/ttyS9
-serial_baud=115200
+serial_baud=460800
 serial_interval=1

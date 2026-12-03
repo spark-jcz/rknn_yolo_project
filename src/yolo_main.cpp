@@ -24,6 +24,8 @@
 #include <fcntl.h>
 #include <termios.h>
 #include <unistd.h>
+#include <poll.h>
+#include <cerrno>
 #include <csignal>
 
 static std::atomic<bool>* g_stop_flag_ptr = nullptr;
@@ -43,9 +45,6 @@ std::string g_serial_port;
 int g_serial_baud = 115200;
 int g_serial_interval = 30;
 int g_serial_fd = -1;
-
-// 输出模式：0=字符，1=字节流
-std::atomic<int> g_output_mode{0};
 
 // 无帧看门狗：stream_timeout_sec 秒未收到新帧即判定断流
 int g_stream_timeout_sec = 5;
@@ -180,9 +179,8 @@ void printYoloDebugFrame(uint64_t frame_id,
 speed_t baudToConstant(int baud);
 int openSerial(const std::string& port, int baud);
 void closeSerial();
-void writeSerialLine(const std::string& line);
-void writeSerialDetection(const cv::Mat& frame,
-                          const std::vector<DetectionResult>& results);
+// 完整写入，内部处理 EAGAIN/EINTR；返回 false 表示本帧没能完整发出
+bool write_all(int fd, const uint8_t* data, size_t n);
 void captureLoop(const OpenCvFrameSourceConfig& source_config,
                  BoundedQueue<FrameData>& input_queue,
                  std::atomic<bool>& stop_flag);
@@ -205,9 +203,6 @@ void drawTextBox(cv::Mat& frame,
                  const cv::Scalar& fg,
                  const cv::Scalar& bg);
 bool shouldExitWindow();
-
-void serialReadLoop(std::atomic<bool>& stop_flag);
-void writeSerialBinary(const cv::Mat& frame, const std::vector<DetectionResult>& results);
 
 }  // 匿名命名空间
 
@@ -284,13 +279,8 @@ int main(int argc, char** argv) {
     initDisplay(no_show);
 
     // 初始化串口
-    std::thread serial_read_thread;
     if (!g_serial_port.empty()) {
         g_serial_fd = openSerial(g_serial_port, g_serial_baud);
-        if (g_serial_fd >= 0) {
-            serial_read_thread = std::thread(serialReadLoop, std::ref(stop_flag));
-            std::cout << "[SERIAL] 默认输出模式：字符（发送 0x11 切换为字节流，0x10 切换回字符）" << std::endl;
-        }
     }
 
     g_last_frame_ms.store(nowSteadyMs());   // 从启动就开始计「多久没帧」
@@ -324,19 +314,12 @@ int main(int argc, char** argv) {
 
 
     std::vector<DetectionResult> results;
-    uint64_t serial_frame_count = 0;
     while (!stop_flag.load()) {
         YoloFrameResult result;
         if (result_queue.tryPopLatest(result)) {
             results = std::move(result.detections);
             if (!no_show && !result.vis.empty()) {
                 cv::imshow("RKNN YOLO Detector", result.vis);
-            }
-
-            // 串口输出（每 g_serial_interval 帧输出一条）
-            ++serial_frame_count;
-            if (g_serial_fd >= 0 && serial_frame_count % g_serial_interval == 0) {
-                writeSerialDetection(result.vis, results);
             }
         }
 
@@ -362,9 +345,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (serial_read_thread.joinable()) {
-        serial_read_thread.join();
-    }
     closeSerial();
     releaseDisplay(no_show);
     return 0;
@@ -791,90 +771,32 @@ bool shouldExitWindow() {
     return key == 'q' || key == 27;
 }
 
-void writeSerialBinary(const cv::Mat& frame,
-                       const std::vector<DetectionResult>& results) {
-    if (g_serial_fd < 0 || frame.empty()) return;
-
-    // 整数形式的视场中心
-    const int origin_x = frame.cols / 2;
-    const int origin_y = frame.rows / 2;
-
-    auto classToType = [](const std::string& name) -> uint8_t {
-        if (name == "person") return 0x01;
-        if (name == "dog")    return 0x02;
-        if (name == "cat")    return 0x03;
-        return 0x00;
-    };
-
-    auto packFloat = [](float val, uint8_t* dst) {
-        uint32_t bits;
-        std::memcpy(&bits, &val, 4);
-        dst[0] = static_cast<uint8_t>(bits & 0xFF);
-        dst[1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
-        dst[2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
-        dst[3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
-    };
-
-    auto sendFrame = [&](uint8_t obj_type, float coord_x, float coord_y) {
-        uint8_t buf[21] = {};
-        buf[0]  = 0xA5; buf[1]  = 0xDA; buf[2]  = 0x15; buf[3]  = 0x00;
-        buf[4]  = 0x00; buf[5]  = 0x00; buf[6]  = 0x00; buf[7]  = 0x00;
-        buf[8]  = 0x01; buf[9]  = 0x02; buf[10] = 0x55;
-        buf[11] = obj_type;
-        packFloat(coord_x, &buf[12]);
-        packFloat(coord_y, &buf[16]);
-        uint8_t sum = 0;
-        for (int i = 0; i < 20; ++i) sum += buf[i];
-        buf[20] = static_cast<uint8_t>(-static_cast<int8_t>(sum));
-
-        ssize_t written = ::write(g_serial_fd, buf, 21);
-        if (written < 0) {
-            std::cerr << "[SERIAL] 二进制写入失败" << std::endl;
+// 完整写入 n 字节。
+// fd 是 O_NONBLOCK，发送缓冲区满时 write 返回 EAGAIN，必须等可写后重试；
+// 否则会只写进半帧，飞控侧整帧校验必然失败。
+bool write_all(int fd, const uint8_t* data, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = ::write(fd, data + off, n - off);
+        if (w > 0) {
+            off += static_cast<size_t>(w);
+            continue;
         }
-        tcdrain(g_serial_fd);
-    };
-
-    if (results.empty()) {
-        sendFrame(0x00, 0.0f, 0.0f);
-    } else {
-        for (const auto& r : results) {
-            // 全部用整数计算，最后一步才转 float
-            int center_x = r.bbox.x + r.bbox.width / 2;
-            int center_y = r.bbox.y + r.bbox.height / 2;
-            int offset_x = center_x - origin_x;
-            int offset_y = origin_y - center_y;
-            float coord_x = static_cast<float>(offset_x);
-            float coord_y = static_cast<float>(offset_y);
-            sendFrame(classToType(r.class_name), coord_x, coord_y);
+        if (w < 0 && errno == EINTR) {
+            continue;
         }
-    }
-}
-
-void serialReadLoop(std::atomic<bool>& stop_flag) {
-    uint8_t byte;
-    while (!stop_flag.load()) {
-        ssize_t n = ::read(g_serial_fd, &byte, 1);
-        if (n == 1) {
-            if (byte == 0x11) {
-                if (g_output_mode.load() == 0) {
-                    g_output_mode.store(1);
-                    std::cout << "[SERIAL] 输出模式切换为：字节流" << std::endl;
-                } else {
-                    std::cout << "[SERIAL] 当前已是字节流模式，无需切换" << std::endl;
-                }
-            } else if (byte == 0x10) {
-                if (g_output_mode.load() == 1) {
-                    g_output_mode.store(0);
-                    std::cout << "[SERIAL] 输出模式切换为：字符" << std::endl;
-                } else {
-                    std::cout << "[SERIAL] 当前已是字符模式，无需切换" << std::endl;
-                }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            if (::poll(&pfd, 1, 100) <= 0) {
+                return false;   // 100ms 仍写不进去，放弃本帧
             }
+            continue;
         }
-        if (n <= 0) {
-            usleep(10000);
-        }
+        return false;
     }
+    return true;
 }
 
 speed_t baudToConstant(int baud) {
@@ -939,47 +861,10 @@ int openSerial(const std::string& port, int baud) {
 
 void closeSerial() {
     if (g_serial_fd >= 0) {
+        tcdrain(g_serial_fd);   // 等最后一帧移位完成再关，避免尾部被截断
         ::close(g_serial_fd);
         g_serial_fd = -1;
         std::cout << "[SERIAL] 串口已关闭" << std::endl;
-    }
-}
-
-void writeSerialLine(const std::string& line) {
-    if (g_serial_fd < 0) return;
-    const std::string data = line + "\r\n";
-    ssize_t written = ::write(g_serial_fd, data.c_str(), data.size());
-    if (written < 0) {
-        std::cerr << "[SERIAL] 写入失败" << std::endl;
-    }
-    tcdrain(g_serial_fd);
-}
-
-void writeSerialDetection(const cv::Mat& frame,
-                          const std::vector<DetectionResult>& results) {
-    if (g_serial_fd < 0) return;
-    if (g_output_mode.load() == 1) {
-        writeSerialBinary(frame, results);
-        return;
-    }
-    if (frame.empty() || results.empty()) return;
-
-    const double cx_origin = frame.cols / 2.0;
-    const double cy_origin = frame.rows / 2.0;
-
-    for (const auto& r : results) {
-        double img_cx = r.bbox.x + r.bbox.width / 2.0;
-        double img_cy = r.bbox.y + r.bbox.height / 2.0;
-        double coord_x = img_cx - cx_origin;
-        double coord_y = cy_origin - img_cy;
-
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(0);
-        oss << "@DET," << r.class_name
-            << "," << r.confidence
-            << "," << coord_x
-            << "," << coord_y;
-        writeSerialLine(oss.str());
     }
 }
 
