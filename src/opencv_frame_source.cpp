@@ -9,6 +9,8 @@ namespace {
 int backendFromString(const std::string& backend) {
     if (backend == "v4l2" || backend == "V4L2") return cv::CAP_V4L2;
     if (backend == "gstreamer" || backend == "GSTREAMER") return cv::CAP_GSTREAMER;
+    // 显式指定 ffmpeg：读本地视频文件时用它，绕开 GStreamer 依赖链
+    if (backend == "ffmpeg" || backend == "FFMPEG") return cv::CAP_FFMPEG;
     if (backend == "any" || backend == "ANY" || backend.empty()) return cv::CAP_ANY;
     return cv::CAP_ANY;
 }

@@ -23,7 +23,6 @@ camera_backend=gstreamer
 camera_width=1920
 camera_height=1080
 camera_fps=0
-no_show=0
 
 confidence_threshold=0.25
 nms_threshold=0.45
@@ -33,11 +32,13 @@ yolo_thread_num=1
 yolo_core_sequence=auto
 
 # 0: show the OpenCV window; 1: inference only, suitable for headless use.
-no_show=0
+# 板子上生产运行取 1：无 DISPLAY 时 waitKey 会抛异常，且主循环会被窗口事件拖慢
+# 导致 13.8Hz 掉帧。
+no_show=1
 # Print lightweight status every 30 completed frames.
 debug=1
 
 # 串口输出配置
 serial_port=/dev/ttyS9
 serial_baud=460800
-serial_interval=1
+# serial_interval 已废弃：v1.1 协议按固定节拍发帧，不再有「字符间隔」概念

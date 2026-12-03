@@ -741,12 +741,26 @@ void captureLoop(const OpenCvFrameSourceConfig& source_config,
                  BoundedQueue<FrameData>& input_queue,
                  std::atomic<bool>& stop_flag) {
     OpenCvFrameSource source;
-    if (!source.open(source_config)) {
-        stop_flag.store(true);
+    // 视频源可能比检测器晚就绪：中转终端拉流、相机节点枚举都要几秒。
+    // 这里绝不能一失败就退出——退出会连带停掉心跳，飞控直接判定视觉端离线，
+    // 而实际只是「视频还没来」。每 2 秒重试一次，直到源就绪或被要求退出。
+    int open_fails = 0;
+    while (!stop_flag.load()) {
+        if (source.open(source_config)) {
+            break;
+        }
+        ++open_fails;
+        if (open_fails == 1 || open_fails % 15 == 0) {
+            std::cerr << "[CAPTURE] 视频源打开失败，每 2 秒重试（第 " << open_fails
+                      << " 次）；心跳与串口保持在线" << std::endl;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    if (stop_flag.load()) {
         input_queue.notifyAll();
-        //g_last_frame_ms.store(nowSteadyMs());  
         return;
     }
+    std::cout << "[CAPTURE] 视频源已就绪：" << source_config.video_source << std::endl;
 
     // 指定 FPS 时进行帧间节流（视频文件场景）
     const double target_fps = source_config.fps;
@@ -1024,11 +1038,12 @@ void heartbeatLoop(std::atomic<bool>& stop_flag) {
         }
         ++g_hb_sent;
 
-        next += static_cast<int64_t>(COM_HB_PERIOD_MS) * 1000;
-        // 若本轮回调耗时超过一个周期，直接跳过错过的节拍，不做追帧补偿，
-        // 避免挂起后连续补发一堆心跳把串口堵住
+        // next 的单位是毫秒，直接加周期即可。
+        // 不要写成 COM_HB_PERIOD_MS * 1000 —— 那是 tx_test.c 里微秒变量的写法，
+        // 照搬过来会变成 200 秒发一帧。
+        next += static_cast<int64_t>(COM_HB_PERIOD_MS);
         if (next < nowSteadyMs()) {
-            next = nowSteadyMs() + static_cast<int64_t>(COM_HB_PERIOD_MS) * 1000;
+            next = nowSteadyMs() + static_cast<int64_t>(COM_HB_PERIOD_MS);
         }
         std::this_thread::sleep_until(
             std::chrono::steady_clock::time_point(
