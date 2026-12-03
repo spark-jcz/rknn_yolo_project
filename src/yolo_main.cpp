@@ -1,3 +1,4 @@
+#include "com_proto.h"
 #include "opencv_frame_source.h"
 #include "rknn_yolo_infer.h"
 #include "rknn_support_utils.h"
@@ -46,13 +47,36 @@ int g_serial_baud = 115200;
 int g_serial_interval = 30;
 int g_serial_fd = -1;
 
+// ---- 协议 v1.1 全局状态 ----
+// 帧内 ts_ms 的起点：程序启动时刻，之后单调递增
+int64_t g_t0_ms = 0;
+// 串口写锁：心跳线程、图像帧、航迹帧三个写者共用，保证一帧 74 字节不被交错
+std::mutex g_wr_mutex;
+// 心跳 status 里由其它模块维护的位（bit1 航迹装订 / bit3 有目标），
+// bit0 与 bit2 由心跳线程每轮实时计算
+std::atomic<uint8_t> g_status{COM_ST_VISION_ALIVE};
+std::atomic<uint64_t> g_hb_sent{0};
+
+// bit2 判据：500ms 内有帧才算视频有效
+constexpr int64_t kVideoValidMs = 500;
+
 // 无帧看门狗：stream_timeout_sec 秒未收到新帧即判定断流
 int g_stream_timeout_sec = 5;
 std::atomic<int64_t> g_last_frame_ms{0};
+// 是否真的收到过帧。区分「刚启动还没来帧」与「曾经有帧后来断了」，
+// 否则启动后 500ms 内会误报 VIDEO_VALID。
+std::atomic<bool> g_have_frame{false};
 
 int64_t nowSteadyMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// 帧协议用的时间戳：从启动时刻起算的毫秒数。
+// 与 nowSteadyMs() 同源，避免调度基准和时间戳基准不一致带来漂移。
+uint32_t nowMs() {
+    const int64_t d = nowSteadyMs() - g_t0_ms;
+    return d > 0 ? static_cast<uint32_t>(d) : 0u;
 }
 
 struct FrameData {
@@ -181,6 +205,8 @@ int openSerial(const std::string& port, int baud);
 void closeSerial();
 // 完整写入，内部处理 EAGAIN/EINTR；返回 false 表示本帧没能完整发出
 bool write_all(int fd, const uint8_t* data, size_t n);
+// 心跳线程：5Hz 发送 0x01 帧，status 每轮实时计算
+void heartbeatLoop(std::atomic<bool>& stop_flag);
 void captureLoop(const OpenCvFrameSourceConfig& source_config,
                  BoundedQueue<FrameData>& input_queue,
                  std::atomic<bool>& stop_flag);
@@ -278,12 +304,22 @@ int main(int argc, char** argv) {
 
     initDisplay(no_show);
 
+    // 协议时钟起点：心跳与图像帧的 ts_ms 都从这里起算
+    g_t0_ms = nowSteadyMs();
+
     // 初始化串口
     if (!g_serial_port.empty()) {
         g_serial_fd = openSerial(g_serial_port, g_serial_baud);
     }
+    if (g_serial_fd < 0) {
+        std::cerr << "[SERIAL] 串口未就绪，心跳帧不会发出" << std::endl;
+    }
 
     g_last_frame_ms.store(nowSteadyMs());   // 从启动就开始计「多久没帧」
+    std::thread heartbeat_thread(heartbeatLoop, std::ref(stop_flag));
+    std::cout << "[HB] 心跳线程已启动：" << (1000 / COM_HB_PERIOD_MS)
+              << "Hz，status 随视频流实时变化" << std::endl;
+
     std::thread capture_thread(captureLoop,
                                std::cref(source_config),
                                std::ref(input_queue),
@@ -344,8 +380,14 @@ int main(int argc, char** argv) {
             t.join();
         }
     }
+    // 心跳线程必须在本线程之前停下：它还在写同一个 fd，
+    // 先 closeSerial 会出现「关掉 fd 后仍有写入」的竞争
+    if (heartbeat_thread.joinable()) {
+        heartbeat_thread.join();
+    }
 
     closeSerial();
+    std::cout << "[HB] 累计发送心跳 " << g_hb_sent.load() << " 帧" << std::endl;
     releaseDisplay(no_show);
     return 0;
 }
@@ -608,6 +650,7 @@ void captureLoop(const OpenCvFrameSourceConfig& source_config,
             break;
         }
         g_last_frame_ms.store(nowSteadyMs());   // 成功取帧才刷新
+        g_have_frame.store(true);
 
         FrameData data;
         data.id = ++frame_id;
@@ -797,6 +840,51 @@ bool write_all(int fd, const uint8_t* data, size_t n) {
         return false;
     }
     return true;
+}
+
+// 心跳线程：唯一职责是按 200ms 周期把 0x01 帧送上串口。
+// status 每轮重新算，所以飞控看到的位始终反映「此刻」的视觉端状态，
+// 而不是某个线程上一次写进去的陈旧值。
+void heartbeatLoop(std::atomic<bool>& stop_flag) {
+    uint8_t frame[COM_FRAME_LEN];
+    uint16_t seq = 0;
+    int64_t next = nowSteadyMs();
+
+    while (!stop_flag.load()) {
+        // bit0 ALIVE：能执行到这里就说明进程活着，无条件置位
+        g_status.fetch_or(COM_ST_VISION_ALIVE);
+
+        // bit2 VIDEO_VALID：真的收到过帧，且最近一帧距今不到 500ms。
+        // 用 fetch_or / fetch_and 而不是 load+store 整体回写，
+        // 否则会把其它线程刚置上的 bit1（航迹）/ bit3（目标）冲掉。
+        const int64_t last = g_last_frame_ms.load();
+        if (g_have_frame.load() && last > 0 && nowSteadyMs() - last < kVideoValidMs) {
+            g_status.fetch_or(COM_ST_VIDEO_VALID);
+        } else {
+            g_status.fetch_and(static_cast<uint8_t>(~COM_ST_VIDEO_VALID));
+        }
+        const uint8_t st = g_status.load();
+
+        com_pack_heartbeat(frame, nowMs(), st, seq++);
+
+        if (g_serial_fd >= 0) {
+            std::lock_guard<std::mutex> lock(g_wr_mutex);
+            // 写失败不重试：心跳可丢弃，下一轮 200ms 后自然补上
+            (void)write_all(g_serial_fd, frame, COM_FRAME_LEN);
+        }
+        ++g_hb_sent;
+
+        next += static_cast<int64_t>(COM_HB_PERIOD_MS) * 1000;
+        // 若本轮回调耗时超过一个周期，直接跳过错过的节拍，不做追帧补偿，
+        // 避免挂起后连续补发一堆心跳把串口堵住
+        if (next < nowSteadyMs()) {
+            next = nowSteadyMs() + static_cast<int64_t>(COM_HB_PERIOD_MS) * 1000;
+        }
+        std::this_thread::sleep_until(
+            std::chrono::steady_clock::time_point(
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::milliseconds(next))));
+    }
 }
 
 speed_t baudToConstant(int baud) {
