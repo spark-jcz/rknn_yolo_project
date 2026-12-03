@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -60,6 +61,14 @@ std::atomic<uint64_t> g_hb_sent{0};
 // bit2 判据：500ms 内有帧才算视频有效
 constexpr int64_t kVideoValidMs = 500;
 
+// ---- 图像帧（0x03）参数 ----
+// 发送频率跟随相机，13.8Hz 固定时基。G 包会把这两项挪进 detector_config.txt
+constexpr double kFrameHz = 13.8;
+// 检测结果超过这个时长没更新，就认为目标已丢失，发 valid=0 而不是重发旧坐标
+constexpr int64_t kTargetStaleMs = 200;
+// 断流持续超过这个时长才退出进程（给守护脚本留重启入口）；0 表示永不退出
+constexpr int64_t kStreamExitMs = 60 * 1000;
+
 // 无帧看门狗：stream_timeout_sec 秒未收到新帧即判定断流
 int g_stream_timeout_sec = 5;
 std::atomic<int64_t> g_last_frame_ms{0};
@@ -77,6 +86,12 @@ int64_t nowSteadyMs() {
 uint32_t nowMs() {
     const int64_t d = nowSteadyMs() - g_t0_ms;
     return d > 0 ? static_cast<uint32_t>(d) : 0u;
+}
+
+// 图像帧节拍用微秒，避免 72.5ms 周期被毫秒取整后累积漂移
+int64_t nowSteadyUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 struct FrameData {
@@ -207,6 +222,8 @@ void closeSerial();
 bool write_all(int fd, const uint8_t* data, size_t n);
 // 心跳线程：5Hz 发送 0x01 帧，status 每轮实时计算
 void heartbeatLoop(std::atomic<bool>& stop_flag);
+// 检测框坐标系转换：图像左上角原点 -> 画面中心原点、y 向下为正
+com_box toComBox(const DetectionResult& det, int frame_w, int frame_h);
 void captureLoop(const OpenCvFrameSourceConfig& source_config,
                  BoundedQueue<FrameData>& input_queue,
                  std::atomic<bool>& stop_flag);
@@ -325,20 +342,48 @@ int main(int argc, char** argv) {
                                std::ref(input_queue),
                                std::ref(stop_flag));
 
-    // 无帧看门狗 v2（守护线程，detach，常驻）：
-    // 1) stream_timeout_sec 秒未收到新帧（含首帧/首帧前的 open 阻塞）→ 判定断流，强制退出；
-    // 2) 收到退出请求后 2 秒仍未退完（join/串口收尾卡住）→ 强制结束进程。
+    // 无帧看门狗 v3（守护线程，detach，常驻）：
+    // 1) stream_timeout_sec 秒未收到新帧 → 判定断流，清 status.bit2/bit3，
+    //    进程继续运行等待流恢复。这样飞控能区分「视觉端死了」（心跳停）
+    //    与「只是没视频」（心跳在、bit2=0）。
+    // 2) 断流累计到 kStreamExitMs 才退出进程，给守护脚本留重启入口。
+    // 3) 收到退出请求后 2 秒仍未退完（join/串口收尾卡住）→ 强制结束进程。
     std::thread([&stop_flag]() {
+        bool stream_lost = false;
+        int64_t lost_since_ms = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
+
+            const int64_t now = nowSteadyMs();
             const int64_t last = g_last_frame_ms.load();
-            if (last > 0 &&
-                nowSteadyMs() - last > static_cast<int64_t>(g_stream_timeout_sec) * 1000) {
-                std::cerr << "[WATCHDOG] " << g_stream_timeout_sec
-                          << " 秒未收到新帧，判定视频流断开，强制退出" << std::endl;
-                std::cerr.flush(); std::cout.flush();
-                _exit(0);
+            const bool no_frame =
+                last > 0 &&
+                now - last > static_cast<int64_t>(g_stream_timeout_sec) * 1000;
+
+            if (no_frame) {
+                // bit2 心跳线程 500ms 后本来也会清；这里显式清是为了让 bit3
+                // 同时失效——最后一帧算出来的目标坐标已经不可信了。
+                g_status.fetch_and(static_cast<uint8_t>(
+                    ~COM_ST_VIDEO_VALID & ~COM_ST_TARGET_PRESENT));
+
+                if (!stream_lost) {
+                    stream_lost = true;
+                    lost_since_ms = now;
+                    std::cerr << "[WATCHDOG] " << g_stream_timeout_sec
+                              << " 秒未收到新帧，判定视频断流；已清 status.bit2/bit3，"
+                                 "心跳继续" << std::endl;
+                    std::cerr.flush();
+                } else if (kStreamExitMs > 0 && now - lost_since_ms >= kStreamExitMs) {
+                    std::cerr << "[WATCHDOG] 断流已持续 " << (kStreamExitMs / 1000)
+                              << " 秒，退出进程等待重启" << std::endl;
+                    std::cerr.flush(); std::cout.flush();
+                    _exit(0);
+                }
+            } else if (stream_lost) {
+                stream_lost = false;
+                std::cout << "[WATCHDOG] 视频流已恢复" << std::endl;
             }
+
             if (stop_flag.load()) {
                 std::this_thread::sleep_for(std::chrono::seconds(2));
                 std::cerr << "[WATCHDOG] 退出超时，强制结束进程" << std::endl;
@@ -350,12 +395,86 @@ int main(int argc, char** argv) {
 
 
     std::vector<DetectionResult> results;
+
+    // 图像帧发送状态。只在主循环这一条线程里访问，不需要加锁。
+    com_box last_box{};
+    uint8_t last_conf = 0;
+    bool last_valid = false;
+    int64_t last_det_ms = 0;
+    int frame_w = source_config.width > 0 ? source_config.width : 1920;
+    int frame_h = source_config.height > 0 ? source_config.height : 1080;
+    const int64_t img_period_us = static_cast<int64_t>(1000000.0 / kFrameHz);
+    int64_t next_img_us = nowSteadyUs();
+
     while (!stop_flag.load()) {
         YoloFrameResult result;
         if (result_queue.tryPopLatest(result)) {
             results = std::move(result.detections);
+            if (!result.vis.empty()) {
+                frame_w = result.vis.cols;   // 以实际推理分辨率为准
+                frame_h = result.vis.rows;
+            }
+
+            // 多目标时取置信度最高的一个作为上报目标
+            const DetectionResult* best = nullptr;
+            for (const auto& det : results) {
+                if (best == nullptr || det.confidence > best->confidence) {
+                    best = &det;
+                }
+            }
+            if (best != nullptr) {
+                last_box = toComBox(*best, frame_w, frame_h);
+                const float pct = best->confidence * 100.0f;
+                last_conf = static_cast<uint8_t>(
+                    std::min(100.0f, std::max(0.0f, pct)));   // 向零截断，与 ref_frames 一致
+                last_valid = true;
+            } else {
+                last_valid = false;
+            }
+            last_det_ms = nowSteadyMs();
+
             if (!no_show && !result.vis.empty()) {
                 cv::imshow("RKNN YOLO Detector", result.vis);
+            }
+        }
+
+        // ---- 0x03 图像帧：固定 13.8Hz 节拍，发「当前最新目标」----
+        const int64_t now_us = nowSteadyUs();
+        if (now_us >= next_img_us) {
+            const int64_t since_frame = nowSteadyMs() - g_last_frame_ms.load();
+            const bool video_ok = g_have_frame.load() && since_frame < kVideoValidMs;
+
+            if (g_serial_fd >= 0 && video_ok) {
+                // 检测结果过期就别再喂旧坐标，改发 valid=0
+                const bool fresh =
+                    last_valid && (nowSteadyMs() - last_det_ms <= kTargetStaleMs) &&
+                    (frame_w > 0) && (frame_h > 0);
+
+                uint8_t img_frame[COM_FRAME_LEN];
+                com_pack_image(img_frame, nowMs(),
+                               fresh ? uint8_t{1} : uint8_t{0},
+                               fresh ? last_conf : uint8_t{0},
+                               fresh ? &last_box : nullptr);
+
+                {
+                    std::lock_guard<std::mutex> lock(g_wr_mutex);
+                    (void)write_all(g_serial_fd, img_frame, COM_FRAME_LEN);
+                }
+
+                if (fresh) {
+                    g_status.fetch_or(COM_ST_TARGET_PRESENT);
+                } else {
+                    g_status.fetch_and(static_cast<uint8_t>(~COM_ST_TARGET_PRESENT));
+                }
+            } else if (g_serial_fd >= 0) {
+                // 视频已失效：目标坐标必然过期，立刻清 bit3，不必等看门狗 5 秒
+                g_status.fetch_and(static_cast<uint8_t>(~COM_ST_TARGET_PRESENT));
+            }
+
+            // 节拍推进放在判定之外：断流期间也要走时基，恢复后不会连发补帧
+            next_img_us += img_period_us;
+            if (next_img_us < now_us) {
+                next_img_us = now_us + img_period_us;
             }
         }
 
@@ -634,6 +753,7 @@ void captureLoop(const OpenCvFrameSourceConfig& source_config,
     auto next_frame_time = std::chrono::steady_clock::now();
 
     uint64_t frame_id = 0;
+    int64_t last_empty_log_ms = 0;   // 空帧日志节流
     while (!stop_flag.load()) {
         if (target_fps > 0.0) {
             std::this_thread::sleep_until(next_frame_time);
@@ -645,9 +765,16 @@ void captureLoop(const OpenCvFrameSourceConfig& source_config,
         cv::Mat frame = source.captureFrame();
         const auto end = std::chrono::steady_clock::now();
         if (frame.empty()) {
-            std::cerr << "读取到空图像，YOLO 采集线程退出" << std::endl;
-            stop_flag.store(true);
-            break;
+            // 断流时 GStreamer 会持续返回空帧。这里不能退出：一旦退出，
+            // 心跳线程也会跟着停，飞控就分不清「视觉端死了」和「只是没视频」。
+            // 统一交给看门狗判定，连续无帧超过 kStreamExitMs 才真正退出进程。
+            const int64_t now = nowSteadyMs();
+            if (now - last_empty_log_ms >= 5000) {
+                last_empty_log_ms = now;
+                std::cerr << "[CAPTURE] 读到空帧，等待视频流恢复…" << std::endl;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
         }
         g_last_frame_ms.store(nowSteadyMs());   // 成功取帧才刷新
         g_have_frame.store(true);
@@ -840,6 +967,29 @@ bool write_all(int fd, const uint8_t* data, size_t n) {
         return false;
     }
     return true;
+}
+
+// 检测框坐标系转换。
+// 图像坐标原点在左上角、y 向下；协议要求原点在画面中心、x 右为正、y 下为正。
+// 注意 y 这里**不做翻转**——与 printYoloDebugFrame 里给人看的「上为正」相反，
+// 别把那段代码的 cy_origin - img_cy 照搬过来。
+com_box toComBox(const DetectionResult& det, int frame_w, int frame_h) {
+    const double cx = frame_w / 2.0;
+    const double cy = frame_h / 2.0;
+    const double left   = det.bbox.x;
+    const double top    = det.bbox.y;
+    const double right  = det.bbox.x + det.bbox.width;
+    const double bottom = det.bbox.y + det.bbox.height;
+
+    const auto x_of = [cx](double v) { return static_cast<int16_t>(std::lround(v - cx)); };
+    const auto y_of = [cy](double v) { return static_cast<int16_t>(std::lround(v - cy)); };
+
+    com_box box;
+    box.tl.x = x_of(left);   box.tl.y = y_of(top);
+    box.tr.x = x_of(right);  box.tr.y = y_of(top);
+    box.br.x = x_of(right);  box.br.y = y_of(bottom);
+    box.bl.x = x_of(left);   box.bl.y = y_of(bottom);
+    return box;
 }
 
 // 心跳线程：唯一职责是按 200ms 周期把 0x01 帧送上串口。
