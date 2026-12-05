@@ -105,9 +105,15 @@ function(attach_rpath_check target)
             VERBATIM)
     endif()
 endfunction()
+# BUILD_WITH_INSTALL_RPATH：构建树也只用 INSTALL_RPATH。否则 CMake 会自动把链接时
+# 用到的库目录（/home/<user>/.../third_party/... 这类绝对路径）追加进来，而这个目标
+# 的链接项里含有裸名库，拼接后在末尾留下一个空项（语义 = 当前目录，可被同名 .so
+# 劫持）。板上实测对比：capture_images 无空项，本目标多出一个 ':'，多出来的正是
+# 自动追加段。$ORIGIN/../third_party 在 build/ 与 bin/ 两个位置都成立。
 set_target_properties(rknn_yolo_detector PROPERTIES
     BUILD_RPATH "${BUNDLED_RPATH}"
     INSTALL_RPATH "${BUNDLED_RPATH}"
+    BUILD_WITH_INSTALL_RPATH TRUE
 )
 attach_rpath_check(rknn_yolo_detector)
 # --disable-new-dtags makes the bundled paths become DT_RPATH, which matters at
@@ -170,6 +176,7 @@ target_link_libraries(capture_images PRIVATE
 set_target_properties(capture_images PROPERTIES
     BUILD_RPATH "${BUNDLED_RPATH}"
     INSTALL_RPATH "${BUNDLED_RPATH}"
+    BUILD_WITH_INSTALL_RPATH TRUE
 )
 attach_rpath_check(capture_images)
 target_link_options(capture_images PRIVATE
