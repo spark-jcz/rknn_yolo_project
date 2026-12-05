@@ -134,7 +134,24 @@ camera_backend=gstreamer
 输入、输出和标签正确后，再恢复多 worker 配置。
 
 设置 `no_show=1` 可在无显示环境中仅执行推理；此模式没有窗口，因此不能使用 `q` 或 `Esc`
-退出，需在终端按 `Ctrl+C` 停止。显示模式下按 `q` 或 `Esc` 退出。
+退出，需在终端按 `Ctrl+C` 停止。显示模式下按 `q` 或 `Esc` 退出。生产部署（板子不配屏）
+默认就是 `no_show=1`，程序里代码默认值也是 `true`；将来接显示器时把该项改成 `0` 即可。
+
+v1.1 帧协议的运行参数也在同一份配置里，改完重启进程生效（越界值会直接报错退出）：
+
+```text
+frame_hz=13.8          # 图像帧 0x03 发送频率，1.0 ~ 120.0
+target_stale_ms=200    # 检测结果超过该时长未更新即发 valid=0，1 ~ 60000
+stream_exit_ms=60000   # 断流累计超过该时长退出进程，给守护脚本留重启入口；0 = 永不退出
+wp_udp_port=5005       # 航迹帧 0x02 的 UDP 接收端口
+wp_repeat_ms=10000     # 航迹内容不变时的强制重发周期，1000 ~ 86400000
+```
+
+启动时会无条件打印一行 `[CONFIG] frame_hz=... no_show=... debug=...`，用来核对实际生效值。
+
+`scripts/run_yolo.sh` 是唯一启动入口，默认 `PLUGIN_MODE=system`（只用系统 GStreamer 栈）。
+需要看闭包版本和解码元件探测时加 `DIAG=1`：`DIAG=1 bash scripts/run_yolo.sh`。
+同一台机器只允许跑一个实例：第二个实例会打印 `[LOCK] 已有实例在运行（pid=...）` 后退出。
 
 程序优先从项目根目录读取 `detector_config.txt`；若直接在 `build/` 中运行，
 则读取其父目录中的同名配置文件。
