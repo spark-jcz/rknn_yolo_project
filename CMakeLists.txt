@@ -81,12 +81,35 @@ target_link_libraries(rknn_yolo_detector PRIVATE
 
 # DT_RPATH is intentional: it is inherited by transitive bundled libraries,
 # including video and GUI backends. No LD_LIBRARY_PATH is required at runtime.
-set(BUNDLED_RPATH
-    "$ORIGIN/../third_party/opencv/lib/aarch64:$ORIGIN/../third_party/rknn/runtime/Linux/librknn_api/aarch64:$ORIGIN/../third_party/runtime/aarch64")
+#
+# 用 CMake list 表达三个搜索目录，再拼成 ':' 分隔串。
+# 直接写成一整串带冒号的字符串容易被后续拼接带出空项（空项 = 当前目录，
+# 可被同名 .so 劫持），见 cmake/check_rpath.cmake 的校验。
+# 这里用 string(REPLACE) 而不是 list(JOIN)，保持 cmake_minimum_required(3.10) 可用。
+set(BUNDLED_RPATH_DIRS
+    "$ORIGIN/../third_party/opencv/lib/aarch64"
+    "$ORIGIN/../third_party/rknn/runtime/Linux/librknn_api/aarch64"
+    "$ORIGIN/../third_party/runtime/aarch64")
+string(REPLACE ";" ":" BUNDLED_RPATH "${BUNDLED_RPATH_DIRS}")
+
+# 构建后校验 RPATH 里没有空项。目前只告警：空项来源需要在板上用 readelf
+# 确认一次；确认干净后可把 check_rpath.cmake 里的 WARNING 改成 FATAL_ERROR。
+find_program(READELF_EXECUTABLE readelf)
+function(attach_rpath_check target)
+    if(READELF_EXECUTABLE)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                    "-DREADELF=${READELF_EXECUTABLE}"
+                    "-DBINARY=$<TARGET_FILE:${target}>"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_rpath.cmake"
+            VERBATIM)
+    endif()
+endfunction()
 set_target_properties(rknn_yolo_detector PROPERTIES
     BUILD_RPATH "${BUNDLED_RPATH}"
     INSTALL_RPATH "${BUNDLED_RPATH}"
 )
+attach_rpath_check(rknn_yolo_detector)
 # --disable-new-dtags makes the bundled paths become DT_RPATH, which matters at
 # RUNTIME. It does nothing for the link step: DT_RPATH is not consulted when ld
 # resolves the indirect dependencies of libopencv_*.so (libprotobuf.so.17,
@@ -148,6 +171,7 @@ set_target_properties(capture_images PROPERTIES
     BUILD_RPATH "${BUNDLED_RPATH}"
     INSTALL_RPATH "${BUNDLED_RPATH}"
 )
+attach_rpath_check(capture_images)
 target_link_options(capture_images PRIVATE
     "-Wl,-rpath-link,${BUNDLED_RUNTIME_DIR}"
 )

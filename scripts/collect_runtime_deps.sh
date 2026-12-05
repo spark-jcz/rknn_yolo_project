@@ -16,13 +16,33 @@ if [[ ! -x "${BINARY}" ]]; then
     exit 2
 fi
 
-is_glibc_baseline() {
+# 必须跟随目标系统版本、绝不能打进闭包的库。
+# libstdc++ / libgcc_s 尤其关键：闭包里塞一份旧的就顶掉系统的新符号，
+# 直接表现为 GLIBCXX_3.4.30 not found（交接文档 7.2 踩过一次）。
+is_system_baseline() {
     case "$(basename "$1")" in
-        ld-linux-aarch64.so.1|libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1)
+        ld-linux-aarch64.so.1*|libc.so.6*|libm.so.6*|libpthread.so.0*|libdl.so.2*|\
+librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*)
             return 0 ;;
         *)
             return 1 ;;
     esac
+}
+
+# 兜底校验：老版本脚本收集出来的闭包可能已经含基线库，这里必须拦住，
+# 否则打完包在板上跑起来就是 GLIBCXX 缺失，且很难联想到是闭包的问题。
+check_baseline_not_bundled() {
+    local hits
+    hits="$(find "${RUNTIME_DIR}" -maxdepth 1 \( -type f -o -type l \) \
+        \( -name 'libstdc++.so.6*' -o -name 'libgcc_s.so.1*' \
+           -o -name 'libc.so.6*' -o -name 'ld-linux-aarch64.so.1*' \) \
+        ! -name '*.bundled' -print)"
+    if [[ -n "${hits}" ]]; then
+        echo "Error: 系统基线库不得进闭包（必须跟随目标系统版本）：" >&2
+        echo "${hits}" | sed 's/^/  /' >&2
+        echo "  删掉这些文件后重新收集。若确实需要对照旧闭包，可改名加 .bundled 后缀。" >&2
+        return 1
+    fi
 }
 
 copy_dependency() {
@@ -49,7 +69,7 @@ enqueue_dependencies() {
     local dependency
     while IFS= read -r dependency; do
         [[ -n "${dependency}" && -e "${dependency}" ]] || continue
-        if is_glibc_baseline "${dependency}"; then
+        if is_system_baseline "${dependency}"; then
             continue
         fi
         if [[ "${dependency}" == "${THIRD_PARTY}/"* ]]; then
@@ -102,5 +122,6 @@ done
         xargs -0r sha256sum
 ) > "${RUNTIME_DIR}/DEPENDENCIES.sha256"
 
+check_baseline_not_bundled
 bash "${SCRIPT_DIR}/verify_runtime_closure.sh"
 echo "Runtime dependency closure collected in ${RUNTIME_DIR}."

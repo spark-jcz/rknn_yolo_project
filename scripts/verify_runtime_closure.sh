@@ -21,9 +21,13 @@ fi
 # locations without changing the application's runtime contract.
 export LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
-is_glibc_baseline() {
+# 允许从 third_party 之外解析的库：必须跟随目标系统版本。
+# libstdc++ / libgcc_s 在列，意味着它们的版本约束由目标系统承担 —— 这是刻意
+# 的选择：自带一份旧的会顶掉系统新符号，表现为 GLIBCXX_3.4.30 not found。
+is_system_baseline() {
     case "$(basename "$1")" in
-        ld-linux-aarch64.so.1|libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1)
+        ld-linux-aarch64.so.1*|libc.so.6*|libm.so.6*|libpthread.so.0*|libdl.so.2*|\
+librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*)
             return 0 ;;
         *)
             return 1 ;;
@@ -53,7 +57,7 @@ check_ldd_closure() {
         else
             continue
         fi
-        if [[ "${dependency}" == "${THIRD_PARTY}/"* ]] || is_glibc_baseline "${dependency}"; then
+        if [[ "${dependency}" == "${THIRD_PARTY}/"* ]] || is_system_baseline "${dependency}"; then
             continue
         fi
         echo "Error: non-glibc dependency escaped third_party: ${artifact} -> ${dependency}" >&2
@@ -73,5 +77,17 @@ if [[ -d "${THIRD_PARTY}/runtime/bin" ]]; then
     done < <(find "${THIRD_PARTY}/runtime/bin" -type f -print0)
 fi
 check_ldd_closure "${BINARY}"
+
+# 基线库进了闭包就一定会抢先系统版本（RPATH 指向 runtime 目录），
+# 这条校验是最后一道闸：打完包才发现 GLIBCXX 缺失，排查成本太高。
+baseline_hits="$(find "${THIRD_PARTY}" \( -type f -o -type l \) \
+    \( -name 'libstdc++.so.6*' -o -name 'libgcc_s.so.1*' \
+       -o -name 'libc.so.6*' -o -name 'ld-linux-aarch64.so.1*' \) \
+    ! -name '*.bundled' -print)"
+if [[ -n "${baseline_hits}" ]]; then
+    echo "Error: 系统基线库不得打进闭包（必须跟随目标系统版本）：" >&2
+    echo "${baseline_hits}" | sed 's/^/  /' >&2
+    exit 1
+fi
 
 echo "Runtime closure verification passed."
