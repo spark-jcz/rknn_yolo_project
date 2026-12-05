@@ -31,9 +31,11 @@
 #include <poll.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 
 static std::atomic<bool>* g_stop_flag_ptr = nullptr;
@@ -52,6 +54,8 @@ constexpr uint64_t kDebugInterval = 1;
 std::string g_serial_port;
 int g_serial_baud = 115200;
 int g_serial_fd = -1;
+// 单实例锁的 fd：只用来持有 flock，故意不关闭，进程退出时由内核释放
+int g_lock_fd = -1;
 
 // ---- 协议 v1.1 全局状态 ----
 // 帧内 ts_ms 的起点：程序启动时刻，之后单调递增
@@ -253,6 +257,8 @@ void printYoloDebugFrame(uint64_t frame_id,
 speed_t baudToConstant(int baud);
 int openSerial(const std::string& port, int baud);
 void closeSerial();
+// 单实例锁：拿不到锁说明已有检测器在写同一个串口，直接退出
+bool acquireInstanceLock();
 // 完整写入，内部处理 EAGAIN/EINTR；返回 false 表示本帧没能完整发出
 bool write_all(int fd, const uint8_t* data, size_t n);
 // 心跳线程：5Hz 发送 0x01 帧，status 每轮实时计算
@@ -300,6 +306,10 @@ int main(int argc, char** argv) {
     bool no_show = true;
     if (!readConfig(model_config, source_config, no_show)) {
         return -1;
+    }
+    // 必须在开串口、起线程之前拿锁：第二个实例连 ttyS9 都不该碰
+    if (!acquireInstanceLock()) {
+        return 1;
     }
     printDebugConfig(model_config, source_config, no_show);
 
@@ -1322,6 +1332,42 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
     }
 
     ::close(sock);
+}
+
+// 单实例锁。两个检测器同时写 ttyS9，飞控收到的是两路交错的帧，现象是
+// 「校验随机失败」，没有这条日志几乎归因不到。用 flock 而不是 TIOCEXCL：
+// TIOCEXCL 会连带挡住只读的 serial_capture.py，诊断时反而碍事；同一个
+// 二进制的重复启动已被 flock 拦住，这才是真正要防的场景。
+bool acquireInstanceLock() {
+    const char* path = "/tmp/rknn_yolo_detector.lock";
+    const int fd = ::open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        // 锁文件不可用不该阻断生产启动，退化成「无保护」并明确告知
+        std::cerr << "[LOCK] 无法打开锁文件 " << path << "：" << std::strerror(errno)
+                  << "；本次跳过单实例检查" << std::endl;
+        return true;
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        char buf[32] = {0};
+        const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
+        std::string owner;
+        if (n > 0) owner = trim(std::string(buf, static_cast<size_t>(n)));
+        std::cerr << "[LOCK] 已有实例在运行";
+        if (!owner.empty()) std::cerr << "（pid=" << owner << "）";
+        std::cerr << "，本实例退出：两个实例同写 " << g_serial_port
+                  << " 会让飞控收到交错数据。先 pkill -f rknn_yolo_detector 再启动。"
+                  << std::endl;
+        ::close(fd);
+        return false;
+    }
+    // 记下自己的 pid，第二次启动时能直接告诉你是谁占着锁
+    char pid[32];
+    const int len = std::snprintf(pid, sizeof(pid), "%d\n", static_cast<int>(::getpid()));
+    if (len > 0 && ::ftruncate(fd, 0) == 0) {
+        (void)::pwrite(fd, pid, static_cast<size_t>(len), 0);
+    }
+    g_lock_fd = fd;   // 持有到进程结束，flock 由内核在退出时自动释放
+    return true;
 }
 
 speed_t baudToConstant(int baud) {
