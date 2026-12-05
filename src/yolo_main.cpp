@@ -49,11 +49,21 @@ namespace {
 constexpr size_t kInputQueueSize = 10;
 constexpr size_t kResultQueueSize = 10;
 constexpr uint64_t kDebugInterval = 1;
+// 串口属性自愈的巡检周期。termios 是设备级共享的，任何进程都能改；
+// 最常见的破坏是把 c_cflag 的 CSIZE 位清零（stty 显示 cs5），
+// 此后每个字节只发出低 5 位，对端全部校验失败而本进程毫不知情。
+// 一次 tcgetattr 的开销可忽略，5 秒足够在「静默失效」变得难以排查之前抓到。
+constexpr int64_t kSerialCheckMs = 5000;
 
 // 串口全局状态
 std::string g_serial_port;
 int g_serial_baud = 115200;
 int g_serial_fd = -1;
+// openSerial 成功时设置下去的完整属性，作为自愈的比对基准与还原目标。
+// 只有 c_cflag 里 CSIZE/PARENB/CSTOPB/CRTSCTS、c_oflag 的 OPOST、
+// 以及波特率被外部改动才需要还原 —— 其余项改动不影响 74 字节帧的位格式。
+struct termios g_serial_expected {};
+bool g_serial_expected_valid = false;
 // 单实例锁的 fd：只用来持有 flock，故意不关闭，进程退出时由内核释放
 int g_lock_fd = -1;
 
@@ -257,6 +267,9 @@ void printYoloDebugFrame(uint64_t frame_id,
 speed_t baudToConstant(int baud);
 int openSerial(const std::string& port, int baud);
 void closeSerial();
+// 串口属性自愈：比对当前 termios 与 openSerial 时设置的值，被外部改坏就拉回。
+// 心跳线程每 kSerialCheckMs 调一次，平时只多一次 tcgetattr。
+void verifySerialAttributes();
 // 单实例锁：拿不到锁说明已有检测器在写同一个串口，直接退出
 bool acquireInstanceLock();
 // 完整写入，内部处理 EAGAIN/EINTR；返回 false 表示本帧没能完整发出
@@ -393,7 +406,8 @@ int main(int argc, char** argv) {
     g_last_frame_ms.store(nowSteadyMs());   // 从启动就开始计「多久没帧」
     std::thread heartbeat_thread(heartbeatLoop, std::ref(stop_flag));
     std::cout << "[HB] 心跳线程已启动：" << (1000 / COM_HB_PERIOD_MS)
-              << "Hz，status 随视频流实时变化" << std::endl;
+              << "Hz，status 随视频流实时变化；串口属性每 "
+              << (kSerialCheckMs / 1000) << " 秒自检一次" << std::endl;
 
     // 航迹线程与视频链独立：即使视频源没就绪也照常收报、装订航迹
     std::thread waypoint_thread(waypointLoop, std::ref(stop_flag));
@@ -1136,8 +1150,17 @@ void heartbeatLoop(std::atomic<bool>& stop_flag) {
     uint8_t frame[COM_FRAME_LEN];
     uint16_t seq = 0;
     int64_t next = nowSteadyMs();
+    int64_t next_attr_check = nowSteadyMs() + kSerialCheckMs;
 
     while (!stop_flag.load()) {
+        // 串口属性巡检：termios 是设备级共享的，别的进程改坏帧格式之后，
+        // 本进程照旧往 TX 写，对端却整段校验失败，且日志里看不到任何异常。
+        // 这里自己发现并拉回，最坏情况数据中断一个巡检周期。
+        if (g_serial_fd >= 0 && nowSteadyMs() >= next_attr_check) {
+            verifySerialAttributes();
+            next_attr_check = nowSteadyMs() + kSerialCheckMs;
+        }
+
         // bit0 ALIVE：能执行到这里就说明进程活着，无条件置位
         g_status.fetch_or(COM_ST_VISION_ALIVE);
 
@@ -1388,6 +1411,97 @@ speed_t baudToConstant(int baud) {
     }
 }
 
+// 反向映射只用于日志，没覆盖到的速度返回 -1 而不是猜一个值
+int constantToBaud(speed_t speed) {
+    switch (speed) {
+        case B9600:   return 9600;
+        case B19200:  return 19200;
+        case B38400:  return 38400;
+        case B57600:  return 57600;
+        case B115200: return 115200;
+        case B230400: return 230400;
+        case B460800: return 460800;
+        case B921600: return 921600;
+        default:      return -1;
+    }
+}
+
+// 把 c_cflag 的 CSIZE 两位翻译成 stty 的写法，日志里能和 `stty -a` 直接对上。
+// CSIZE 全清就是 CS5（编码值 0），这正是「清位后忘记置回 CS8」的典型结果。
+const char* csizeName(tcflag_t cflag) {
+    switch (cflag & CSIZE) {
+        case CS5: return "cs5";
+        case CS6: return "cs6";
+        case CS7: return "cs7";
+        case CS8: return "cs8";
+        default:  return "cs?";
+    }
+}
+
+void verifySerialAttributes() {
+    if (g_serial_fd < 0 || !g_serial_expected_valid) {
+        return;
+    }
+    struct termios cur {};
+    if (tcgetattr(g_serial_fd, &cur) != 0) {
+        // 端口被关掉或设备消失，写路径自己会发现问题，这里不重复报错
+        return;
+    }
+
+    const tcflag_t want_c = g_serial_expected.c_cflag;
+    const tcflag_t got_c  = cur.c_cflag;
+    const bool csize_bad  = (got_c & CSIZE) != (want_c & CSIZE);
+    const bool framing_bad = (got_c & (PARENB | CSTOPB)) != (want_c & (PARENB | CSTOPB));
+    const bool flow_bad   = (got_c & CRTSCTS) != (want_c & CRTSCTS);
+    const bool opost_bad  = (cur.c_oflag & OPOST) != (g_serial_expected.c_oflag & OPOST);
+    const speed_t want_speed = cfgetospeed(&g_serial_expected);
+    const speed_t got_speed  = cfgetospeed(&cur);
+    const bool speed_bad  = want_speed != got_speed;
+
+    if (!csize_bad && !framing_bad && !flow_bad && !opost_bad && !speed_bad) {
+        return;
+    }
+
+    // 逐项列出差异，避免只说「属性不对」还要人再跑一次 stty 才知道哪不对
+    std::cerr << "[SERIAL] 检测到端口属性被外部修改：";
+    bool first = true;
+    if (csize_bad) {
+        std::cerr << "字符长度 " << csizeName(got_c) << "（应为 " << csizeName(want_c) << "）";
+        first = false;
+    }
+    if (framing_bad) {
+        std::cerr << (first ? "" : "，") << "校验/停止位被改动";
+        first = false;
+    }
+    if (flow_bad) {
+        std::cerr << (first ? "" : "，") << "硬件流控被改动";
+        first = false;
+    }
+    if (opost_bad) {
+        std::cerr << (first ? "" : "，") << "输出处理 OPOST 被"
+                  << ((cur.c_oflag & OPOST) ? "打开" : "关闭");
+        first = false;
+    }
+    if (speed_bad) {
+        std::cerr << (first ? "" : "，") << "波特率 " << constantToBaud(got_speed)
+                  << "（应为 " << constantToBaud(want_speed) << "）";
+        first = false;
+    }
+    std::cerr << "；已恢复为 " << csizeName(want_c) << " @ " << constantToBaud(want_speed)
+              << "bps。异常期间发出的帧对端会全部校验失败，请检查谁动过这个 tty。"
+              << std::endl;
+
+    // TCSANOW 不冲洗输出队列：已在移位中的字节照旧发完，只有后续字符按新属性编码
+    std::lock_guard<std::mutex> lock(g_wr_mutex);
+    if (tcsetattr(g_serial_fd, TCSANOW, &g_serial_expected) != 0) {
+        std::cerr << "[SERIAL][FATAL] 恢复串口属性失败：" << strerror(errno)
+                  << "；后续帧可能仍然不可用，建议重启进程" << std::endl;
+        return;
+    }
+    std::cout << "[SERIAL] 端口属性已恢复：" << g_serial_port << " @" << g_serial_baud
+              << "bps 8N1" << std::endl;
+}
+
 int openSerial(const std::string& port, int baud) {
     int fd = ::open(port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
@@ -1427,6 +1541,10 @@ int openSerial(const std::string& port, int baud) {
         ::close(fd);
         return -1;
     }
+
+    // 记为自愈基准：之后任何外部进程改动了帧格式，心跳线程都会比对出来并还原
+    g_serial_expected = tty;
+    g_serial_expected_valid = true;
 
     tcflush(fd, TCOFLUSH);
     std::cout << "[SERIAL] 串口打开成功：" << port
