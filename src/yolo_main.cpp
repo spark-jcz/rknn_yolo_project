@@ -1364,7 +1364,11 @@ bool acquireInstanceLock() {
     char pid[32];
     const int len = std::snprintf(pid, sizeof(pid), "%d\n", static_cast<int>(::getpid()));
     if (len > 0 && ::ftruncate(fd, 0) == 0) {
-        (void)::pwrite(fd, pid, static_cast<size_t>(len), 0);
+        // 写 pid 只影响「下一个实例能否看到占用者是谁」，失败不影响互斥本身
+        if (::pwrite(fd, pid, static_cast<size_t>(len), 0) != static_cast<ssize_t>(len)) {
+            std::cerr << "[LOCK] 写入 pid 失败（不影响加锁）：" << std::strerror(errno)
+                      << std::endl;
+        }
     }
     g_lock_fd = fd;   // 持有到进程结束，flock 由内核在退出时自动释放
     return true;
