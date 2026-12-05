@@ -8,9 +8,10 @@
 # 用法（CMake POST_BUILD 调用）：
 #   scripts/check_rpath.sh <readelf> <binary>
 #
-# 现阶段只告警不失败：空项来源（CMakeLists 自身还是某个 imported target）
-# 需要在板上用 readelf 确认一次。确认干净后把下面的告警分支改成 exit 1，
-# 长期守住这个约束。
+# 现阶段是硬失败：空项来源已定位（CMake 自动追加的 build-tree rpath，见
+# CMakeLists 里的 BUILD_WITH_INSTALL_RPATH 注释），板上实测两目标 RPATH 均为
+# 三段 $ORIGIN、无空项。从此任何空项都让构建直接失败，长期守住这个约束。
+# 排查辅助：若误报，先看 CMakeFiles/<target>.dir/link.txt 里的 -Wl,*rpath*。
 
 set -uo pipefail
 
@@ -43,7 +44,9 @@ fi
 
 case "${rpath}" in
     *::*|*:)
-        echo "[RPATH][warn] 发现空项（语义是当前目录，可被同名 .so 劫持）：[${rpath}]" >&2
+        echo "[RPATH][FAIL] 发现空项（语义是当前目录，可被同名 .so 劫持）：[${rpath}]" >&2
+        echo "[RPATH][FAIL] 常见来源：CMake 自动追加的 build-tree rpath（用 BUILD_WITH_INSTALL_RPATH 关掉）" >&2
+        exit 1
         ;;
     *)
         echo "[RPATH] 校验通过：[${rpath}]"
