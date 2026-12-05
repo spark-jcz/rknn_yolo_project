@@ -128,7 +128,7 @@ def feed(stats, frame):
 
 
 # system 模式下必须抢占的系统 gst/glib 库。
-# 依据 scripts/run_yolo_test.sh 的实测结论：bundled runtime 是 20.04 时代闭包
+# 依据 scripts/run_yolo.sh 的实测结论：bundled runtime 是 20.04 时代闭包
 # （GStreamer 1.16.2 / GLib 2.64），而 22.04 的系统插件需要 GLib 2.68+ 的
 # g_memdup2，且 GStreamer 有「插件不得高于核心」的版本检查，两者不能混用。
 # 只能整体切到系统栈。
@@ -252,7 +252,7 @@ def main():
                     help="覆盖 camera_backend，例如 ffmpeg / gstreamer / v4l2。"
                          "指向本地视频文件时默认 ffmpeg")
     ap.add_argument("--plugin-mode", default="system", choices=("system", "bundled"),
-                    help="GStreamer 插件来源，默认 system（与 run_yolo_test.sh 一致）")
+                    help="GStreamer 插件来源，默认 system（与 run_yolo.sh 一致）")
     ap.add_argument("--first-frame-timeout", type=float, default=40.0,
                     help="等待首帧的最长秒数")
     args = ap.parse_args()
