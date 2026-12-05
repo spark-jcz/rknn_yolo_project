@@ -89,6 +89,9 @@ struct RuntimeParams {
     double frame_hz = 13.8;
     // 检测结果超过这个时长没更新，就认为目标已丢失，发 valid=0 而不是重发旧坐标
     int64_t target_stale_ms = 200;
+    // 无帧看门狗：这么多秒没收到新帧即判定断流，清 status.bit2/bit3（心跳继续）；
+    // 与下面的 stream_exit_ms 分工不同 —— 这里只判「断流」，那里决定要不要退进程
+    int64_t stream_timeout_sec = 5;
     // 断流持续超过这个时长才退出进程（给守护脚本留重启入口）；0 表示永不退出
     int64_t stream_exit_ms = 60 * 1000;
     // 航迹帧（0x02）UDP 接收端口
@@ -118,8 +121,7 @@ uint64_t fnv1a64(const void* data, size_t n) {
     return h;
 }
 
-// 无帧看门狗：stream_timeout_sec 秒未收到新帧即判定断流
-int g_stream_timeout_sec = 5;
+// 无帧看门狗的判据参数见 RuntimeParams::stream_timeout_sec
 std::atomic<int64_t> g_last_frame_ms{0};
 // 是否真的收到过帧。区分「刚启动还没来帧」与「曾经有帧后来断了」，
 // 否则启动后 500ms 内会误报 VIDEO_VALID。
@@ -252,9 +254,9 @@ bool parseCoreToken(const std::string& token, InferCoreNo& core);
 bool parseBool(const std::string& value);
 std::string coreToString(InferCoreNo core);
 std::string coreSequenceToString(const std::vector<InferCoreNo>& cores);
-void printDebugConfig(const ModelConfig& model_config,
-                      const OpenCvFrameSourceConfig& source_config,
-                      bool no_show);
+void printRunConfig(const ModelConfig& model_config,
+                    const OpenCvFrameSourceConfig& source_config,
+                    bool no_show);
 void printYoloDebugFrame(uint64_t frame_id,
                          double det_fps,
                          double infer_ms,
@@ -324,13 +326,13 @@ int main(int argc, char** argv) {
     if (!acquireInstanceLock()) {
         return 1;
     }
-    printDebugConfig(model_config, source_config, no_show);
+    printRunConfig(model_config, source_config, no_show);
 
     // 生效参数一行打印，机器可读，方便板上核对「我到底按什么在跑」。
     // 不受 debug 开关影响：这是运行契约，不是调试信息。
     std::cout << "[CONFIG] frame_hz=" << g_rt.frame_hz
               << " target_stale_ms=" << g_rt.target_stale_ms
-              << " stream_timeout_sec=" << g_stream_timeout_sec
+              << " stream_timeout_sec=" << g_rt.stream_timeout_sec
               << " stream_exit_ms=" << g_rt.stream_exit_ms
               << " wp_udp_port=" << g_rt.wp_udp_port
               << " wp_repeat_ms=" << g_rt.wp_repeat_ms
@@ -433,7 +435,7 @@ int main(int argc, char** argv) {
             const int64_t last = g_last_frame_ms.load();
             const bool no_frame =
                 last > 0 &&
-                now - last > static_cast<int64_t>(g_stream_timeout_sec) * 1000;
+                now - last > g_rt.stream_timeout_sec * 1000;
 
             if (no_frame) {
                 // bit2 心跳线程 500ms 后本来也会清；这里显式清是为了让 bit3
@@ -444,7 +446,7 @@ int main(int argc, char** argv) {
                 if (!stream_lost) {
                     stream_lost = true;
                     lost_since_ms = now;
-                    std::cerr << "[WATCHDOG] " << g_stream_timeout_sec
+                    std::cerr << "[WATCHDOG] " << g_rt.stream_timeout_sec
                               << " 秒未收到新帧，判定视频断流；已清 status.bit2/bit3，"
                                  "心跳继续" << std::endl;
                     std::cerr.flush();
@@ -724,8 +726,9 @@ bool readConfig(ModelConfig& model_config,
             // 下面的「未知配置项」分支直接启动失败。
             std::cerr << "[CONFIG] serial_interval 已废弃，忽略该项" << std::endl;
         } else if (key == "stream_timeout_sec") {
-            g_stream_timeout_sec = std::stoi(value);
-            if (g_stream_timeout_sec < 1) g_stream_timeout_sec = 1;
+            // 判定断流的阈值，与 stream_exit_ms（决定是否退进程）是两件事：
+            // 默认 5 秒断流、60 秒才退出，中间飞控看到的是「心跳在、bit2=0」
+            if (!parseConfigInt64(key, value, 1.0, 60000.0, g_rt.stream_timeout_sec)) return false;
         } else if (key == "core_no" || key == "core") {
             if (!parseCoreToken(value, model_config.core_no)) {
                 std::cerr << "核心配置值无效：" << value << std::endl;
@@ -814,10 +817,10 @@ std::string coreSequenceToString(const std::vector<InferCoreNo>& cores) {
     return oss.str();
 }
 
-void printDebugConfig(const ModelConfig& model_config,
-                      const OpenCvFrameSourceConfig& source_config,
-                      bool no_show) {
-    std::cout << "[YOLO][debug] model=" << model_config.model_path
+void printRunConfig(const ModelConfig& model_config,
+                    const OpenCvFrameSourceConfig& source_config,
+                    bool no_show) {
+    std::cout << "[YOLO] 运行配置 model=" << model_config.model_path
               << " source=" << source_config.video_source
               << " camera=" << source_config.width << "x" << source_config.height
               << " backend=" << source_config.backend
