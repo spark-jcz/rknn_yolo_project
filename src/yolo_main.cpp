@@ -1183,6 +1183,21 @@ void sendWaypointBurst(uint16_t speed_cms, const com_vec3f wp[COM_WP_COUNT]) {
     g_wp_sent.fetch_add(COM_WP_BURST);
 }
 
+// 航迹发出的唯一出口：发送、刷新重发窗口基准、打日志三件事绑死在一起。
+// 收报侧和 poll 侧原先各写一份，措辞与状态更新很容易再次分叉。
+// reason 只用两个固定字面量，保证 `grep 到期重发` 两条路径都能命中；
+// trigger 区分本次是「收到报文触发」还是「200ms 轮询发现窗口到期」。
+void emitWaypoint(const char* reason, const char* trigger, uint16_t speed_cms,
+                  const com_vec3f wp[COM_WP_COUNT], int64_t& last_send_ms) {
+    sendWaypointBurst(speed_cms, wp);
+    last_send_ms = nowSteadyMs();
+    std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s " << reason
+              << "，连发 " << COM_WP_BURST << " 帧 | speed=" << speed_cms
+              << " cm/s | wp0=(" << wp[0].x << "," << wp[0].y << "," << wp[0].z
+              << ") wp4=(" << wp[4].x << "," << wp[4].y << "," << wp[4].z
+              << ") | trigger=" << trigger << std::endl;
+}
+
 void waypointLoop(std::atomic<bool>& stop_flag) {
     const int sock = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
@@ -1292,26 +1307,17 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
                         speed_cms = sc;
                         std::memcpy(wp, tmp, sizeof(wp));
                         have_wp = true;
-                        last_send_ms = now;
 
-                        sendWaypointBurst(sc, tmp);
-                        std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s "
-                                  << (changed ? "航迹更新" : "内容未变，窗口到期")
-                                  << "，连发 " << COM_WP_BURST << " 帧 | speed=" << sc
-                                  << " cm/s | wp0=(" << tmp[0].x << "," << tmp[0].y << ","
-                                  << tmp[0].z << ") wp4=(" << tmp[4].x << "," << tmp[4].y
-                                  << "," << tmp[4].z << ")" << std::endl;
+                        emitWaypoint(changed ? "航迹更新" : "内容未变，到期重发",
+                                     "rx", sc, tmp, last_send_ms);
                     }
                 }
             }
         }
 
-        // 10 秒窗：总控机不再下发时也要周期性重发，飞控重启后才能重新装订
+        // 重发窗口：总控机不再下发时也要周期性重发，飞控重启后才能重新装订
         if (have_wp && nowSteadyMs() - last_send_ms >= g_rt.wp_repeat_ms) {
-            last_send_ms = nowSteadyMs();
-            sendWaypointBurst(speed_cms, wp);
-            std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s 内容未变，到期重发 "
-                      << COM_WP_BURST << " 帧航迹" << std::endl;
+            emitWaypoint("内容未变，到期重发", "poll", speed_cms, wp, last_send_ms);
         }
     }
 
