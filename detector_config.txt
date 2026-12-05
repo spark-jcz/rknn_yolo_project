@@ -31,14 +31,25 @@ nms_threshold=0.45
 yolo_thread_num=1
 yolo_core_sequence=auto
 
-# 0: show the OpenCV window; 1: inference only, suitable for headless use.
-# 板子上生产运行取 1：无 DISPLAY 时 waitKey 会抛异常，且主循环会被窗口事件拖慢
-# 导致 13.8Hz 掉帧。
+# 0: 在板子的显示器上开窗口显示检测画面；1: 不开窗口，纯推理（headless）。
+# 生产板不配显示屏，默认 1。无 DISPLAY 时开窗口 waitKey 会抛异常，
+# 且主循环被窗口事件拖慢会掉 13.8Hz 节拍。以后换板子若配屏，改这里即可。
 no_show=1
-# Print lightweight status every 30 completed frames.
-debug=1
+# 每 30 帧打一次轻量状态。生产取 0，排障时临时改 1（改完必须重启进程）。
+debug=0
 
 # 串口输出配置
 serial_port=/dev/ttyS9
 serial_baud=460800
-# serial_interval 已废弃：v1.1 协议按固定节拍发帧，不再有「字符间隔」概念
+
+# ---- 运行参数（v1.1 协议，改完重启进程生效）----
+# 图像帧 0x03 发送频率，跟随相机固定时基，允许 1.0~120.0
+frame_hz=13.8
+# 检测结果超过该时长未更新即视为丢目标，发 valid=0 而不是重发旧坐标（毫秒）
+target_stale_ms=200
+# 断流累计超过该时长才退出进程，给守护脚本留重启入口（毫秒）；0 = 永不退出
+stream_exit_ms=60000
+# 航迹帧 0x02 的 UDP 接收端口，总控机按 0x06 报文下发
+wp_udp_port=5005
+# 航迹内容不变时的强制重发周期，保证飞控重启后能重新装订（毫秒，最小 1000）
+wp_repeat_ms=10000

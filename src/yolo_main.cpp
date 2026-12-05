@@ -13,6 +13,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <iomanip>
@@ -50,7 +51,6 @@ constexpr uint64_t kDebugInterval = 1;
 // 串口全局状态
 std::string g_serial_port;
 int g_serial_baud = 115200;
-int g_serial_interval = 30;
 int g_serial_fd = -1;
 
 // ---- 协议 v1.1 全局状态 ----
@@ -66,21 +66,28 @@ std::atomic<uint64_t> g_hb_sent{0};
 // bit2 判据：500ms 内有帧才算视频有效
 constexpr int64_t kVideoValidMs = 500;
 
-// ---- 图像帧（0x03）参数 ----
-// 发送频率跟随相机，13.8Hz 固定时基。G 包会把这两项挪进 detector_config.txt
-constexpr double kFrameHz = 13.8;
-// 检测结果超过这个时长没更新，就认为目标已丢失，发 valid=0 而不是重发旧坐标
-constexpr int64_t kTargetStaleMs = 200;
-// 断流持续超过这个时长才退出进程（给守护脚本留重启入口）；0 表示永不退出
-constexpr int64_t kStreamExitMs = 60 * 1000;
+// ---- 运行参数（detector_config.txt 可覆盖，代码里只留兜底默认值）----
+// 这些原本是 constexpr，改一个数字就要重编译；现在全部走配置项，
+// 板上就地改 detector_config.txt、重启进程即可生效。
+// readConfig 之后只读，不再被任何线程写入，所以不必加锁。
+struct RuntimeParams {
+    // 图像帧（0x03）发送频率，跟随相机固定时基
+    double frame_hz = 13.8;
+    // 检测结果超过这个时长没更新，就认为目标已丢失，发 valid=0 而不是重发旧坐标
+    int64_t target_stale_ms = 200;
+    // 断流持续超过这个时长才退出进程（给守护脚本留重启入口）；0 表示永不退出
+    int64_t stream_exit_ms = 60 * 1000;
+    // 航迹帧（0x02）UDP 接收端口
+    uint16_t wp_udp_port = 5005;
+    // 航迹内容不变时的强制重发周期。总控机只在航迹变更时下发，但这个窗口保证
+    // 飞控重启后仍能重新装订，不必等下一次航迹更新。
+    int64_t wp_repeat_ms = 10 * 1000;
+};
+RuntimeParams g_rt;
 
-// ---- 航迹帧（0x02）参数 ----
-// 总控机通过 UDP 下发，报文：0x06 + uint32 LE len + UTF-8 JSON
+// 协议常量：属于帧格式定义的一部分，不随部署环境变化，保持 constexpr。
+// 总控机下发的 UDP 报文：0x06 + uint32 LE len + UTF-8 JSON
 constexpr uint8_t kWpUdpType = 0x06;
-constexpr uint16_t kWpUdpPort = 5005;
-// 内容不变时的强制重发周期。总控机只在航迹变更时下发，但这个窗口保证
-// 飞控重启后仍能重新装订，不必等下一次航迹更新。
-constexpr int64_t kWpRepeatMs = 10 * 1000;
 // 单包上限：5 点航迹的 JSON 约 300 字节，留足余量又不吃栈
 constexpr size_t kWpRxMax = 4096;
 
@@ -289,14 +296,24 @@ int main(int argc, char** argv) {
     // 1. 读取配置。
     ModelConfig model_config;
     OpenCvFrameSourceConfig source_config;
-    bool no_show = false;
+    // 板子不配显示屏，headless 是安全默认：no_show=0 才会 opencv namedWindow。
+    bool no_show = true;
     if (!readConfig(model_config, source_config, no_show)) {
         return -1;
     }
-    // if (model_config.debug) {
-    //     printDebugConfig(model_config, source_config, no_show);
-    // }
     printDebugConfig(model_config, source_config, no_show);
+
+    // 生效参数一行打印，机器可读，方便板上核对「我到底按什么在跑」。
+    // 不受 debug 开关影响：这是运行契约，不是调试信息。
+    std::cout << "[CONFIG] frame_hz=" << g_rt.frame_hz
+              << " target_stale_ms=" << g_rt.target_stale_ms
+              << " stream_timeout_sec=" << g_stream_timeout_sec
+              << " stream_exit_ms=" << g_rt.stream_exit_ms
+              << " wp_udp_port=" << g_rt.wp_udp_port
+              << " wp_repeat_ms=" << g_rt.wp_repeat_ms
+              << " no_show=" << (no_show ? 1 : 0)
+              << " debug=" << (model_config.debug ? 1 : 0)
+              << std::endl;
 
     source_config.debug = model_config.debug;
 
@@ -380,7 +397,7 @@ int main(int argc, char** argv) {
     // 1) stream_timeout_sec 秒未收到新帧 → 判定断流，清 status.bit2/bit3，
     //    进程继续运行等待流恢复。这样飞控能区分「视觉端死了」（心跳停）
     //    与「只是没视频」（心跳在、bit2=0）。
-    // 2) 断流累计到 kStreamExitMs 才退出进程，给守护脚本留重启入口。
+    // 2) 断流累计到 stream_exit_ms 才退出进程，给守护脚本留重启入口。
     // 3) 收到退出请求后 2 秒仍未退完（join/串口收尾卡住）→ 强制结束进程。
     std::thread([&stop_flag]() {
         bool stream_lost = false;
@@ -407,8 +424,9 @@ int main(int argc, char** argv) {
                               << " 秒未收到新帧，判定视频断流；已清 status.bit2/bit3，"
                                  "心跳继续" << std::endl;
                     std::cerr.flush();
-                } else if (kStreamExitMs > 0 && now - lost_since_ms >= kStreamExitMs) {
-                    std::cerr << "[WATCHDOG] 断流已持续 " << (kStreamExitMs / 1000)
+                } else if (g_rt.stream_exit_ms > 0 &&
+                           now - lost_since_ms >= g_rt.stream_exit_ms) {
+                    std::cerr << "[WATCHDOG] 断流已持续 " << (g_rt.stream_exit_ms / 1000)
                               << " 秒，退出进程等待重启" << std::endl;
                     std::cerr.flush(); std::cout.flush();
                     _exit(0);
@@ -437,7 +455,7 @@ int main(int argc, char** argv) {
     int64_t last_det_ms = 0;
     int frame_w = source_config.width > 0 ? source_config.width : 1920;
     int frame_h = source_config.height > 0 ? source_config.height : 1080;
-    const int64_t img_period_us = static_cast<int64_t>(1000000.0 / kFrameHz);
+    const int64_t img_period_us = static_cast<int64_t>(1000000.0 / g_rt.frame_hz);
     int64_t next_img_us = nowSteadyUs();
 
     while (!stop_flag.load()) {
@@ -481,7 +499,7 @@ int main(int argc, char** argv) {
             if (g_serial_fd >= 0 && video_ok) {
                 // 检测结果过期就别再喂旧坐标，改发 valid=0
                 const bool fresh =
-                    last_valid && (nowSteadyMs() - last_det_ms <= kTargetStaleMs) &&
+                    last_valid && (nowSteadyMs() - last_det_ms <= g_rt.target_stale_ms) &&
                     (frame_w > 0) && (frame_h > 0);
 
                 uint8_t img_frame[COM_FRAME_LEN];
@@ -559,6 +577,40 @@ std::string trim(const std::string& s) {
     return s.substr(begin, end - begin + 1);
 }
 
+// 运行参数（frame_hz 等）的数值解析：格式不对就判失败，不做静默兜底。
+// 用 strtod 而不是 std::stod —— stod 抛异常会直接把进程 terminate 掉，
+// 配置文件里多敲一个字符就变成「启动即崩」，排查成本太高。
+bool parseConfigNumber(const std::string& key, const std::string& value, double& out) {
+    const char* begin = value.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin || *end != '\0' || errno == ERANGE) {
+        std::cerr << "配置项 " << key << " 的值不是有效数字：" << value << std::endl;
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool parseConfigInt64(const std::string& key, const std::string& value,
+                      double min_value, double max_value, int64_t& out) {
+    double parsed = 0.0;
+    if (!parseConfigNumber(key, value, parsed)) return false;
+    // 先按 double 判范围再转 int64，避免超范围值直接转换是未定义行为
+    if (parsed < min_value || parsed > max_value) {
+        std::cerr << "配置项 " << key << " 超出允许范围 " << min_value << "~"
+                  << max_value << "：" << value << std::endl;
+        return false;
+    }
+    if (parsed != static_cast<double>(static_cast<int64_t>(parsed))) {
+        std::cerr << "配置项 " << key << " 必须是整数：" << value << std::endl;
+        return false;
+    }
+    out = static_cast<int64_t>(parsed);
+    return true;
+}
+
 bool readConfig(ModelConfig& model_config,
                 OpenCvFrameSourceConfig& source_config,
                 bool& no_show) {
@@ -622,9 +674,31 @@ bool readConfig(ModelConfig& model_config,
             g_serial_port = value;
         } else if (key == "serial_baud") {
             g_serial_baud = std::stoi(value);
+        } else if (key == "frame_hz") {
+            double v = 0.0;
+            if (!parseConfigNumber(key, value, v)) return false;
+            if (v < 1.0 || v > 120.0) {
+                std::cerr << "配置项 frame_hz 超出允许范围 1.0~120.0：" << value << std::endl;
+                return false;
+            }
+            g_rt.frame_hz = v;
+        } else if (key == "target_stale_ms") {
+            if (!parseConfigInt64(key, value, 1.0, 60000.0, g_rt.target_stale_ms)) return false;
+        } else if (key == "stream_exit_ms") {
+            // 0 有明确语义：永不因断流退出，交给外部守护策略处理
+            if (!parseConfigInt64(key, value, 0.0, 86400000.0, g_rt.stream_exit_ms)) return false;
+        } else if (key == "wp_udp_port") {
+            int64_t port = g_rt.wp_udp_port;
+            if (!parseConfigInt64(key, value, 1.0, 65535.0, port)) return false;
+            g_rt.wp_udp_port = static_cast<uint16_t>(port);
+        } else if (key == "wp_repeat_ms") {
+            // 低于 1 秒会让 200ms 的 poll 循环几乎每轮都重发，直接把串口灌满
+            if (!parseConfigInt64(key, value, 1000.0, 86400000.0, g_rt.wp_repeat_ms)) return false;
         } else if (key == "serial_interval") {
-            g_serial_interval = std::stoi(value);
-            if (g_serial_interval < 1) g_serial_interval = 1;
+            // v1.1 起废弃：帧按固定节拍发送，不再有「字符间隔」概念。
+            // 保留分支只为兼容板上可能残留的旧配置副本 —— 否则会命中
+            // 下面的「未知配置项」分支直接启动失败。
+            std::cerr << "[CONFIG] serial_interval 已废弃，忽略该项" << std::endl;
         } else if (key == "stream_timeout_sec") {
             g_stream_timeout_sec = std::stoi(value);
             if (g_stream_timeout_sec < 1) g_stream_timeout_sec = 1;
@@ -820,7 +894,7 @@ void captureLoop(const OpenCvFrameSourceConfig& source_config,
         if (frame.empty()) {
             // 断流时 GStreamer 会持续返回空帧。这里不能退出：一旦退出，
             // 心跳线程也会跟着停，飞控就分不清「视觉端死了」和「只是没视频」。
-            // 统一交给看门狗判定，连续无帧超过 kStreamExitMs 才真正退出进程。
+            // 统一交给看门狗判定，连续无帧超过 stream_exit_ms 才真正退出进程。
             const int64_t now = nowSteadyMs();
             if (now - last_empty_log_ms >= 5000) {
                 last_empty_log_ms = now;
@@ -1121,16 +1195,16 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(kWpUdpPort);
+    addr.sin_port = htons(g_rt.wp_udp_port);
     if (::bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         // 端口被占绝不能影响心跳与图像帧，线程自行退出即可
-        std::cerr << "[WP] 绑定 UDP " << kWpUdpPort << " 失败：" << std::strerror(errno)
+        std::cerr << "[WP] 绑定 UDP " << g_rt.wp_udp_port << " 失败：" << std::strerror(errno)
                   << "；航迹功能不可用（心跳与图像帧不受影响）" << std::endl;
         ::close(sock);
         return;
     }
-    std::cout << "[WP] 航迹接收已就绪：udp://0.0.0.0:" << kWpUdpPort
-              << "（内容不变时每 " << (kWpRepeatMs / 1000) << " 秒重发）" << std::endl;
+    std::cout << "[WP] 航迹接收已就绪：udp://0.0.0.0:" << g_rt.wp_udp_port
+              << "（内容不变时每 " << (g_rt.wp_repeat_ms / 1000) << " 秒重发）" << std::endl;
 
     uint64_t last_hash = 0;
     bool have_hash = false;
@@ -1209,7 +1283,7 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
 
                         const int64_t now = nowSteadyMs();
                         const bool changed = !have_hash || h != last_hash;
-                        if (!changed && now - last_send_ms < kWpRepeatMs) {
+                        if (!changed && now - last_send_ms < g_rt.wp_repeat_ms) {
                             continue;   // 内容没变且窗口内，不重复占用串口
                         }
 
@@ -1233,7 +1307,7 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
         }
 
         // 10 秒窗：总控机不再下发时也要周期性重发，飞控重启后才能重新装订
-        if (have_wp && nowSteadyMs() - last_send_ms >= kWpRepeatMs) {
+        if (have_wp && nowSteadyMs() - last_send_ms >= g_rt.wp_repeat_ms) {
             last_send_ms = nowSteadyMs();
             sendWaypointBurst(speed_cms, wp);
             std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s 内容未变，到期重发 "
