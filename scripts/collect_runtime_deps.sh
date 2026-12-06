@@ -56,11 +56,15 @@ copy_dependency() {
     destination="${RUNTIME_DIR}/$(basename "${resolved}")"
     link_name="${RUNTIME_DIR}/$(basename "${dependency}")"
 
-    if [[ -e "${destination}" ]] && ! cmp -s "${resolved}" "${destination}"; then
-        echo "Error: dependency basename collision for $(basename "${resolved}")" >&2
-        exit 2
-    fi
-    if [[ ! -e "${destination}" ]]; then
+    if [[ -e "${destination}" ]]; then
+        # 闭包里已有同名库（soname 相同）：保留闭包版本。
+        # 运行期 RPATH 指向闭包，闭包这份才是实际加载的，拿系统那份覆盖它才是
+        # 危险方向。内容不同只提示，不中止 —— 否则清掉 LD_LIBRARY_PATH 后必然
+        # 撞上（系统 libcairo / libz 等与闭包版本常不一致）。
+        if ! cmp -s "${resolved}" "${destination}"; then
+            echo "[KEEP] 闭包已有同名库，保留闭包版本：$(basename "${resolved}")" >&2
+        fi
+    else
         cp -a "${resolved}" "${destination}"
     fi
     if [[ "${link_name}" != "${destination}" ]]; then
@@ -102,8 +106,9 @@ enqueue_artifact() {
 # 于是插件本体留在包里、依赖永远补不上。这里在收集前先剔干净，不需要维护
 # 插件名单 —— 将来若把系统插件目录整体拷进来，这段也会自动清理。
 prune_broken_plugins() {
-    local plugin missing count=0
+    local plugin missing count=0 scanned=0
     while IFS= read -r -d '' plugin; do
+        scanned=$((scanned + 1))
         missing="$(
             LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${plugin}" 2>/dev/null \
                 | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' '
@@ -114,7 +119,7 @@ prune_broken_plugins() {
         rm -f "${plugin}"
         count=$((count + 1))
     done < <(find "${RUNTIME_PLUGINS}" -type f -name '*.so' -print0 2>/dev/null)
-    echo "[PRUNE] 共剔除 ${count} 个插件（可选依赖未随闭包携带）"
+    echo "[PRUNE] 扫描 ${RUNTIME_PLUGINS}：找到 ${scanned} 个插件，剔除 ${count} 个（可选依赖未随闭包携带）"
 }
 
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin"
