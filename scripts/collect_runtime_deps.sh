@@ -147,6 +147,38 @@ prune_broken_plugins() {
     echo "[PRUNE] 扫描 ${RUNTIME_PLUGINS}：找到 ${scanned} 个插件，剔除 ${count} 个（依赖无法随闭包携带）"
 }
 
+# 闭包库里也有同类残留：早期收集把某个库拷了进来，但它的依赖当时是 not found
+# 被跳过，于是库里躺着一个永远加载不起来的孤儿（如 libgupnp-igd-1.0，唯一用到
+# 它的 libgstwebrtc 插件已被剔除）。这里清掉「自身依赖凑不齐」的库，并顺手删
+# 掉因此变成悬空的 soname 符号链接。
+# 只在依赖复制完成、插件剔除之后执行；若某个库确实被二进制需要，它本来也加载
+# 不了，删掉不会让运行态更差。
+prune_unusable_libs() {
+    local lib reasons line dep count=0 scanned=0
+    while IFS= read -r -d '' lib; do
+        scanned=$((scanned + 1))
+        reasons=""
+        while IFS= read -r line; do
+            if [[ "${line}" == *'not found'* ]]; then
+                reasons+="未找到 ${line%% *}；"
+            fi
+        done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${lib}" 2>/dev/null)
+        if [[ -z "${reasons}" ]]; then
+            continue
+        fi
+        echo "[PRUNE] 剔除不可用库 $(basename "${lib}")（${reasons%?}）"
+        rm -f "${lib}"
+        count=$((count + 1))
+    done < <(find "${RUNTIME_DIR}" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
+    if [[ "${count}" -gt 0 ]]; then
+        find "${RUNTIME_DIR}" -maxdepth 1 -xtype l -print 2>/dev/null | while IFS= read -r dangling; do
+            echo "[PRUNE] 移除悬空链接 $(basename "${dangling}")"
+            rm -f "${dangling}"
+        done
+    fi
+    echo "[PRUNE] 扫描 ${RUNTIME_DIR}：找到 ${scanned} 个库，剔除 ${count} 个"
+}
+
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin"
 declare -A visited=() queued=()
 queue=()
@@ -178,6 +210,7 @@ done
 # 插件却因先扫描而被误删。此处的判断口径与 verify_runtime_closure.sh 一致，
 # 所以剔完即可通过校验。
 prune_broken_plugins
+prune_unusable_libs
 
 (
     cd "${THIRD_PARTY}/runtime"
