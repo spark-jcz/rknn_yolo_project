@@ -19,7 +19,14 @@ fi
 # ldd is also run directly on shared objects, which do not inherit the
 # executable's DT_RPATH. This validation-only search path mirrors the bundled
 # locations without changing the application's runtime contract.
-export LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+#
+# 必须只注入给 ldd，不能全局 export：全局导出会让本脚本里的 find 也加载
+# bundled 的 libselinux，打出「no version information available」这类噪音，
+# 掩盖真正的报错。
+ldd_bundle() {
+    LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+        LC_ALL=C ldd "$@"
+}
 
 # 允许从 third_party 之外解析的库：必须跟随目标系统版本。
 # libstdc++ / libgcc_s 在列，意味着它们的版本约束由目标系统承担 —— 这是刻意
@@ -62,7 +69,7 @@ check_ldd_closure() {
         fi
         echo "Error: non-glibc dependency escaped third_party: ${artifact} -> ${dependency}" >&2
         return 1
-    done < <(LC_ALL=C ldd "${artifact}")
+    done < <(ldd_bundle "${artifact}")
 }
 
 check_aarch64 "${BINARY}"

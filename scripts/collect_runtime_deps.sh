@@ -6,6 +6,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BINARY="${PROJECT_ROOT}/build/rknn_yolo_detector"
 THIRD_PARTY="${PROJECT_ROOT}/third_party"
 RUNTIME_DIR="${THIRD_PARTY}/runtime/aarch64"
+BUNDLED_LOADER_PATH="${THIRD_PARTY}/opencv/lib/aarch64:${THIRD_PARTY}/rknn/runtime/Linux/librknn_api/aarch64:${RUNTIME_DIR}"
 
 if [[ "$(uname -m)" != "aarch64" ]]; then
     echo "Error: collect dependencies on the aarch64 RK3588 target." >&2
@@ -92,7 +93,29 @@ enqueue_artifact() {
     queue+=("${artifact}")
 }
 
+# 依赖解析不到的插件留着没有意义：GStreamer 扫描时 dlopen 失败、直接跳过，
+# 只会让启动日志变脏；同时它会让 verify_runtime_closure.sh 判定闭包不完整。
+# 根因是 enqueue_dependencies 只收集「解析成功」的依赖，`=> not found` 被跳过，
+# 于是插件本体留在包里、依赖永远补不上。这里在收集前先剔干净，不需要维护
+# 插件名单 —— 将来若把系统插件目录整体拷进来，这段也会自动清理。
+prune_broken_plugins() {
+    local plugin missing count=0
+    while IFS= read -r -d '' plugin; do
+        missing="$(
+            LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${plugin}" 2>/dev/null \
+                | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' '
+        )"
+        missing="${missing% }"
+        [[ -n "${missing}" ]] || continue
+        echo "[PRUNE] 剔除 $(basename "${plugin}")（缺：${missing}）"
+        rm -f "${plugin}"
+        count=$((count + 1))
+    done < <(find "${RUNTIME_DIR}/plugins" -type f -name '*.so' -print0 2>/dev/null)
+    echo "[PRUNE] 共剔除 ${count} 个插件（可选依赖未随闭包携带）"
+}
+
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin"
+prune_broken_plugins
 declare -A visited=() queued=()
 queue=()
 enqueue_artifact "${BINARY}"
