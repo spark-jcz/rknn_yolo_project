@@ -113,13 +113,15 @@ enqueue_artifact() {
 # 闭包里的插件目录压根不参与加载，剔掉对现网零影响；若将来启用 bundled 模式，
 # 缺的插件依赖需要另外补，属独立任务。
 prune_broken_plugins() {
-    local plugin reasons line dep count=0 scanned=0
+    local plugin reasons line dep libname count=0 scanned=0
     while IFS= read -r -d '' plugin; do
         scanned=$((scanned + 1))
         reasons=""
         while IFS= read -r line; do
             if [[ "${line}" == *'not found'* ]]; then
-                reasons+="未找到 ${line%% *}；"
+                libname="${line%% *}"
+                libname="${libname#"${libname%%[![:space:]]*}"}"
+                reasons+="未找到 ${libname}；"
                 continue
             fi
             if [[ "${line}" =~ =\>[[:space:]]+(/[^[:space:]]+) ]]; then
@@ -151,32 +153,67 @@ prune_broken_plugins() {
 # 被跳过，于是库里躺着一个永远加载不起来的孤儿（如 libgupnp-igd-1.0，唯一用到
 # 它的 libgstwebrtc 插件已被剔除）。这里清掉「自身依赖凑不齐」的库，并顺手删
 # 掉因此变成悬空的 soname 符号链接。
-# 只在依赖复制完成、插件剔除之后执行；若某个库确实被二进制需要，它本来也加载
-# 不了，删掉不会让运行态更差。
+#
+# 判定与 verify 一致：依赖 not found，或依赖跑到闭包外，都算凑不齐。删掉一个库
+# 会让依赖它的库也跟着凑不齐（libgupnp-igd → libnice → …），所以必须循环到
+# 稳定为止，否则每轮只会前进一步。
+#
+# 安全闸：先算出 BINARY 的完整依赖闭包，凡是其中的库一律不删；真出现核心库
+# 依赖不完整，直接报错退出，等人来处理（那意味着收集本身有缺口，删库只会把
+# 问题埋得更深）。
 prune_unusable_libs() {
-    local lib reasons line dep count=0 scanned=0
-    while IFS= read -r -d '' lib; do
-        scanned=$((scanned + 1))
-        reasons=""
-        while IFS= read -r line; do
-            if [[ "${line}" == *'not found'* ]]; then
-                reasons+="未找到 ${line%% *}；"
+    local binary_closure lib reasons line dep libname removed=0 pass=0 total=0
+    binary_closure="$(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${BINARY}" 2>/dev/null \
+        | awk '/=> \/[^ ]+/ { print $3 } /^\// { print $1 }')"
+
+    while :; do
+        removed=0
+        while IFS= read -r -d '' lib; do
+            reasons=""
+            while IFS= read -r line; do
+                if [[ "${line}" == *'not found'* ]]; then
+                    libname="${line%% *}"
+                    libname="${libname#"${libname%%[![:space:]]*}"}"
+                    reasons+="未找到 ${libname}；"
+                    continue
+                fi
+                if [[ "${line}" =~ =\>[[:space:]]+(/[^[:space:]]+) ]]; then
+                    dep="${BASH_REMATCH[1]}"
+                elif [[ "${line}" =~ ^[[:space:]]*(/[^[:space:]]+) ]]; then
+                    dep="${BASH_REMATCH[1]}"
+                else
+                    continue
+                fi
+                if [[ "${dep}" == "${THIRD_PARTY}/"* ]]; then
+                    continue
+                fi
+                if is_system_baseline "${dep}"; then
+                    continue
+                fi
+                reasons+="闭包外 ${dep##*/}；"
+            done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${lib}" 2>/dev/null)
+            if [[ -z "${reasons}" ]]; then
+                continue
             fi
-        done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${lib}" 2>/dev/null)
-        if [[ -z "${reasons}" ]]; then
-            continue
+            if printf '%s\n' "${binary_closure}" | grep -Fxq "${lib}"; then
+                echo "Error: 核心库依赖不完整，不得删除：$(basename "${lib}")（${reasons%?}）" >&2
+                return 1
+            fi
+            echo "[PRUNE] 剔除不可用库 $(basename "${lib}")（${reasons%?}）"
+            rm -f "${lib}"
+            removed=$((removed + 1))
+        done < <(find "${RUNTIME_DIR}" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
+        total=$((total + removed))
+        pass=$((pass + 1))
+        if [[ "${removed}" -eq 0 ]]; then
+            break
         fi
-        echo "[PRUNE] 剔除不可用库 $(basename "${lib}")（${reasons%?}）"
-        rm -f "${lib}"
-        count=$((count + 1))
-    done < <(find "${RUNTIME_DIR}" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
-    if [[ "${count}" -gt 0 ]]; then
         find "${RUNTIME_DIR}" -maxdepth 1 -xtype l -print 2>/dev/null | while IFS= read -r dangling; do
             echo "[PRUNE] 移除悬空链接 $(basename "${dangling}")"
             rm -f "${dangling}"
         done
-    fi
-    echo "[PRUNE] 扫描 ${RUNTIME_DIR}：找到 ${scanned} 个库，剔除 ${count} 个"
+    done
+    echo "[PRUNE] 不可用库清理：${pass} 轮，共剔除 ${total} 个"
 }
 
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin"
