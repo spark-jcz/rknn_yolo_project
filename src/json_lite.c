@@ -191,7 +191,10 @@ int jl_parse_waypoints(const char *text, jl_waypoints *out, char *err, size_t er
             return -1;
         }
         if (out->n_wp >= JL_MAX_WP) {
-            break; /* 超出上限的多余点忽略 */
+            /* 不能静默截断：多出的点会让飞控执行一条比指令更短的航线，
+             * 且现场完全没有提示。报错交给上层整份拒绝并落日志。 */
+            set_err(err, errlen, "航迹点数超过上限");
+            return -1;
         }
         if (parse_point(&v, xyz) != 0) {
             set_err(err, errlen, "航迹点格式错误");

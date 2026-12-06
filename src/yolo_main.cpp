@@ -61,7 +61,7 @@ int g_serial_baud = 115200;
 int g_serial_fd = -1;
 // openSerial 成功时设置下去的完整属性，作为自愈的比对基准与还原目标。
 // 只有 c_cflag 里 CSIZE/PARENB/CSTOPB/CRTSCTS、c_oflag 的 OPOST、
-// 以及波特率被外部改动才需要还原 —— 其余项改动不影响 74 字节帧的位格式。
+// 以及波特率被外部改动才需要还原 —— 其余项改动不影响帧内的位格式。
 struct termios g_serial_expected {};
 bool g_serial_expected_valid = false;
 // 单实例锁的 fd：只用来持有 flock，故意不关闭，进程退出时由内核释放
@@ -70,7 +70,7 @@ int g_lock_fd = -1;
 // ---- 协议 v1.1 全局状态 ----
 // 帧内 ts_ms 的起点：程序启动时刻，之后单调递增
 int64_t g_t0_ms = 0;
-// 串口写锁：心跳线程、图像帧、航迹帧三个写者共用，保证一帧 74 字节不被交错
+// 串口写锁：心跳线程、图像帧、航迹帧三个写者共用，保证一帧 COM_FRAME_LEN 字节不被交错
 std::mutex g_wr_mutex;
 // 心跳 status 里由其它模块维护的位（bit1 航迹装订 / bit3 有目标），
 // bit0 与 bit2 由心跳线程每轮实时计算
@@ -105,7 +105,7 @@ RuntimeParams g_rt;
 // 协议常量：属于帧格式定义的一部分，不随部署环境变化，保持 constexpr。
 // 总控机下发的 UDP 报文：0x06 + uint32 LE len + UTF-8 JSON
 constexpr uint8_t kWpUdpType = 0x06;
-// 单包上限：5 点航迹的 JSON 约 300 字节，留足余量又不吃栈
+// 单包上限：16 点航迹的 JSON 约 600 字节，留足余量又不吃栈
 constexpr size_t kWpRxMax = 4096;
 
 std::atomic<uint64_t> g_wp_sent{0};
@@ -1202,12 +1202,12 @@ void heartbeatLoop(std::atomic<bool>& stop_flag) {
 }
 
 // 持锁连发 COM_WP_BURST 帧 0x02，整段持锁保证中间不插入图像帧
-void sendWaypointBurst(uint16_t speed_cms, const com_vec3f wp[COM_WP_COUNT]) {
+void sendWaypointBurst(uint16_t speed_cms, const com_vec3f* wp, int n_wp) {
     if (g_serial_fd < 0) {
         return;
     }
     uint8_t frame[COM_FRAME_LEN];
-    com_pack_waypoints(frame, nowMs(), speed_cms, wp);
+    com_pack_waypoints(frame, nowMs(), speed_cms, wp, n_wp);
     {
         std::lock_guard<std::mutex> lock(g_wr_mutex);
         for (int i = 0; i < COM_WP_BURST; ++i) {
@@ -1223,14 +1223,17 @@ void sendWaypointBurst(uint16_t speed_cms, const com_vec3f wp[COM_WP_COUNT]) {
 // 收报侧和 poll 侧原先各写一份，措辞与状态更新很容易再次分叉。
 // reason 只用两个固定字面量，保证 `grep 到期重发` 两条路径都能命中；
 // trigger 区分本次是「收到报文触发」还是「200ms 轮询发现窗口到期」。
+// 点数进日志：现场只看 n= 就能判断总控机实际发了几段，不必抓包。
 void emitWaypoint(const char* reason, const char* trigger, uint16_t speed_cms,
-                  const com_vec3f wp[COM_WP_COUNT], int64_t& last_send_ms) {
-    sendWaypointBurst(speed_cms, wp);
+                  const com_vec3f* wp, int n_wp, int64_t& last_send_ms) {
+    sendWaypointBurst(speed_cms, wp, n_wp);
     last_send_ms = nowSteadyMs();
     std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s " << reason
-              << "，连发 " << COM_WP_BURST << " 帧 | speed=" << speed_cms
+              << "，连发 " << COM_WP_BURST << " 帧（n=" << n_wp << "/" << COM_WP_MAX
+              << "）| speed=" << speed_cms
               << " cm/s | wp0=(" << wp[0].x << "," << wp[0].y << "," << wp[0].z
-              << ") wp4=(" << wp[4].x << "," << wp[4].y << "," << wp[4].z
+              << ") wp" << (n_wp - 1) << "=(" << wp[n_wp - 1].x << ","
+              << wp[n_wp - 1].y << "," << wp[n_wp - 1].z
               << ") | trigger=" << trigger << std::endl;
 }
 
@@ -1261,7 +1264,8 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
     bool have_hash = false;
     int64_t last_send_ms = 0;
     uint16_t speed_cms = 0;
-    com_vec3f wp[COM_WP_COUNT] = {};
+    com_vec3f wp[COM_WP_MAX] = {};
+    int n_wp = 0;            // 当前装订的点数，1..COM_WP_MAX
     bool have_wp = false;
     int odd_type_pkts = 0;   // 非航迹报文才节流：第 1、21、41… 条打印
 
@@ -1309,9 +1313,12 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
                                            err, sizeof(err)) != 0) {
                         std::cerr << "[WP] JSON 解析失败：" << err
                                   << "（保留上一份航迹）" << std::endl;
-                    } else if (jw.n_wp != COM_WP_COUNT) {
-                        std::cerr << "[WP] 航迹点数 " << jw.n_wp << " != "
-                                  << COM_WP_COUNT << "，拒绝本次" << std::endl;
+                    } else if (jw.n_wp < 1 || jw.n_wp > COM_WP_MAX) {
+                        // 不截断也不补点：点数越界说明总控机与协议不一致，
+                        // 静默裁剪会让飞控执行一条和指令不同的航线
+                        std::cerr << "[WP] 航迹点数 " << jw.n_wp << " 超出 1.."
+                                  << COM_WP_MAX << "，拒绝本次（保留上一份航迹）"
+                                  << std::endl;
                     } else {
                         double sp = jw.has_speed ? jw.speed : 2.0;
                         if (sp < 0.0) {
@@ -1320,17 +1327,21 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
                         // JSON 的 speed 按 m/s 解释，协议里是 cm/s
                         const uint16_t sc = static_cast<uint16_t>(sp * 100.0 + 0.5);
 
-                        com_vec3f tmp[COM_WP_COUNT];
-                        for (int i = 0; i < COM_WP_COUNT; ++i) {
+                        com_vec3f tmp[COM_WP_MAX] = {};
+                        for (int i = 0; i < jw.n_wp; ++i) {
                             tmp[i].x = static_cast<float>(jw.wp[i][0]);
                             tmp[i].y = static_cast<float>(jw.wp[i][1]);
                             tmp[i].z = static_cast<float>(jw.wp[i][2]);
                         }
 
-                        // 哈希只覆盖 payload（speed + 5 点），ts 传 0 不参与
+                        // 哈希只覆盖真正参与编码的字节（speed + n_pts + 12×n 点），
+                        // ts 传 0 不参与。范围必须随点数收放：按整段 payload 哈希
+                        // 时补 0 区会掩盖「点数变了但点数区恰好相同」的差异。
                         uint8_t probe[COM_FRAME_LEN];
-                        com_pack_waypoints(probe, 0, sc, tmp);
-                        const uint64_t h = fnv1a64(&probe[11], COM_PAYLOAD_LEN);
+                        com_pack_waypoints(probe, 0, sc, tmp, jw.n_wp);
+                        const size_t hlen = (COM_WP_OFF_POINTS - COM_WP_OFF_SPEED) +
+                                            static_cast<size_t>(jw.n_wp) * COM_WP_BYTES;
+                        const uint64_t h = fnv1a64(&probe[COM_WP_OFF_SPEED], hlen);
 
                         const int64_t now = nowSteadyMs();
                         const bool changed = !have_hash || h != last_hash;
@@ -1342,10 +1353,11 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
                         have_hash = true;
                         speed_cms = sc;
                         std::memcpy(wp, tmp, sizeof(wp));
+                        n_wp = jw.n_wp;
                         have_wp = true;
 
                         emitWaypoint(changed ? "航迹更新" : "内容未变，到期重发",
-                                     "rx", sc, tmp, last_send_ms);
+                                     "rx", sc, tmp, jw.n_wp, last_send_ms);
                     }
                 }
             }
@@ -1353,7 +1365,7 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
 
         // 重发窗口：总控机不再下发时也要周期性重发，飞控重启后才能重新装订
         if (have_wp && nowSteadyMs() - last_send_ms >= g_rt.wp_repeat_ms) {
-            emitWaypoint("内容未变，到期重发", "poll", speed_cms, wp, last_send_ms);
+            emitWaypoint("内容未变，到期重发", "poll", speed_cms, wp, n_wp, last_send_ms);
         }
     }
 

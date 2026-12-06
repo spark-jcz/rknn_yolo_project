@@ -1,5 +1,9 @@
 /*
- * com_proto.c -- 串口协议 v1.1 编解码实现（纯 C，无系统依赖）
+ * com_proto.c -- 串口协议 v1.2 编解码实现（纯 C，无系统依赖）
+ *
+ * 帧长由 COM_FRAME_LEN 单点决定：begin() 按它清零并写 len，finish() 按它定位
+ * 校验字节，com_check()/com_rx_pop() 按它切帧。所以 v1.1 -> v1.2 只改常量，
+ * 心跳与图像的字节布局（偏移 11 起）完全不变，只是各自后面多了补 0。
  */
 #include "com_proto.h"
 
@@ -100,13 +104,19 @@ void com_pack_heartbeat(uint8_t f[COM_FRAME_LEN], uint32_t ts_ms,
 }
 
 void com_pack_waypoints(uint8_t f[COM_FRAME_LEN], uint32_t ts_ms,
-                        uint16_t speed_cms, const com_vec3f wp[COM_WP_COUNT])
+                        uint16_t speed_cms, const com_vec3f *wp, int n)
 {
     int i;
+    if (n < 0) {
+        n = 0;
+    } else if (n > COM_WP_MAX) {
+        n = COM_WP_MAX;
+    }
     begin(f, ts_ms, COM_T_WAYPOINT);
-    put_u16(&f[11], speed_cms);
-    for (i = 0; i < COM_WP_COUNT; i++) {
-        uint8_t *p = &f[13 + i * 12];
+    put_u16(&f[COM_WP_OFF_SPEED], speed_cms);
+    f[COM_WP_OFF_COUNT] = (uint8_t)n;
+    for (i = 0; i < n; i++) {
+        uint8_t *p = &f[COM_WP_OFF_POINTS + i * COM_WP_BYTES];
         put_f32(p + 0, wp[i].x);
         put_f32(p + 4, wp[i].y);
         put_f32(p + 8, wp[i].z);
@@ -172,7 +182,7 @@ const char *com_err_str(com_err e)
     switch (e) {
     case COM_OK:          return "OK";
     case COM_E_HEADER:    return "帧头错误";
-    case COM_E_LEN:       return "长度错误(len!=74)";
+    case COM_E_LEN:       return "长度错误(len!=208)";
     case COM_E_CHECKSUM:  return "校验失败";
     case COM_E_TYPE:      return "帧类型非法";
     default:              return "未知错误";
@@ -196,13 +206,20 @@ int com_parse_heartbeat(const uint8_t f[COM_FRAME_LEN], com_heartbeat *out)
 int com_parse_waypoints(const uint8_t f[COM_FRAME_LEN], com_waypoints *out)
 {
     int i;
+    int n;
     if (com_check(f) != COM_OK || f[10] != COM_T_WAYPOINT) {
         return -1;
     }
+    n = f[COM_WP_OFF_COUNT];
+    /* n == 0 不是「空航迹」而是非法：空任务应由上层拒绝，不该占用协议字段 */
+    if (n < 1 || n > COM_WP_MAX) {
+        return -1;
+    }
     out->ts_ms     = get_u32(&f[4]);
-    out->speed_cms = get_u16(&f[11]);
-    for (i = 0; i < COM_WP_COUNT; i++) {
-        const uint8_t *p = &f[13 + i * 12];
+    out->speed_cms = get_u16(&f[COM_WP_OFF_SPEED]);
+    out->n         = n;
+    for (i = 0; i < n; i++) {
+        const uint8_t *p = &f[COM_WP_OFF_POINTS + i * COM_WP_BYTES];
         out->wp[i].x = get_f32(p + 0);
         out->wp[i].y = get_f32(p + 4);
         out->wp[i].z = get_f32(p + 8);

@@ -16,7 +16,9 @@
 extern "C" {
 #endif
 
-#define JL_MAX_WP 8
+/* 与协议的单帧点数上限保持一致（COM_WP_MAX）；两者不一致会导致
+ * 「总控机发了合法点数、这里却解析不下」。 */
+#define JL_MAX_WP 16
 
 typedef struct {
     int    has_speed;
@@ -27,7 +29,7 @@ typedef struct {
 
 /*
  * 返回值：0 成功，-1 失败（err 里是原因）
- * 解析成功后仍需调用方自行校验 n_wp 是否符合预期（协议要求 5）。
+ * 解析成功后由调用方校验 1 <= n_wp <= COM_WP_MAX（协议 v1.2）。
  */
 int jl_parse_waypoints(const char *text, jl_waypoints *out, char *err, size_t errlen);
 

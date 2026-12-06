@@ -1,20 +1,29 @@
 /*
- * com_proto.h -- 视觉端 -> 飞控 串口协议 v1.1（74 字节定长帧）
+ * com_proto.h -- 视觉端 -> 飞控 串口协议 v1.2（208 字节定长帧）
  *
  * 规格文档：../rknn_yolo_project/comProtocol.md
  *
  * 本文件不含任何 Linux 系统调用或第三方依赖，可原样移植进
  * rknn_yolo_project 的工程里（只需把 .c 加进 CMakeLists）。
  *
+ * v1.2 把帧长从 74 放大到 208，三类帧统一长度，用于支持最多 16 个航迹点。
+ * 接收侧因此永远是「切固定 208 字节」，不需要按 len 决定切多少。
+ * v1.1 与 v1.2 的字节布局不兼容，两端必须同版本。
+ *
  * 帧结构：
  *   0-1   A5 DA
- *   2-3   len = 74 (0x004A) 小端
+ *   2-3   len = 208 (0x00D0) 小端
  *   4-7   timestamp_ms      小端，程序启动从 0 起，每 ms +1
  *   8     sender_id  = 0x10
  *   9     receiver_id= 0x20
  *   10    frame_type 0x01 心跳 / 0x02 航迹 / 0x03 图像
- *   11-72 payload 62 字节
- *   73    checksum = 前 73 字节累加取反加一
+ *   11-206 payload 196 字节
+ *   207   checksum = 前 207 字节累加取反加一（整帧和低 8 位为 0）
+ *
+ * payload 按类型划分（未用字节一律补 0）：
+ *   0x01 心跳  11 status / 12 mode / 13-14 seq
+ *   0x02 航迹  11-12 speed_cms / 13 n_pts / 14-205 16 点 × 12 / 206 保留
+ *   0x03 图像  11 valid / 12 confidence / 13-28 四角 int16
  */
 #ifndef COM_PROTO_H
 #define COM_PROTO_H
@@ -27,8 +36,9 @@ extern "C" {
 #endif
 
 /* ---- 常量 ---- */
-#define COM_FRAME_LEN       74
-#define COM_PAYLOAD_LEN     62
+#define COM_FRAME_LEN       208     /* 三类帧统一帧长，接收侧按此定长切分 */
+#define COM_PAYLOAD_LEN     196     /* 11..206 */
+#define COM_HDR_LEN         11      /* 0..10 */
 #define COM_HDR0            0xA5u
 #define COM_HDR1            0xDAu
 #define COM_ID_SENDER       0x10u   /* 视觉端 */
@@ -45,7 +55,17 @@ extern "C" {
 #define COM_ST_VIDEO_VALID      0x04u   /* bit2 视频流有效（<500ms 内有帧） */
 #define COM_ST_TARGET_PRESENT   0x08u   /* bit3 当前有目标 */
 
-#define COM_WP_COUNT        5       /* 固定 5 个航迹点 */
+/*
+ * 航迹点数：一帧最多 16 点（14 + 16×12 = 206，正好用满到保留字节前）。
+ * 点数由 n_pts 显式给出，不能靠「全 0 点」判断结束 —— 原点 (0,0,0) 是合法航点，
+ * 任务里一带「返航到起点」就会被误判成提前结束。
+ */
+#define COM_WP_MAX          16      /* 单帧最多点数 */
+#define COM_WP_BYTES        12      /* 每点 3×float32 */
+#define COM_WP_OFF_SPEED    11      /* speed_cms（小端 u16）在帧内的偏移 */
+#define COM_WP_OFF_COUNT    13      /* n_pts（u8）在帧内的偏移 */
+#define COM_WP_OFF_POINTS   14      /* 首个点 x 在帧内的偏移 */
+
 #define COM_HB_PERIOD_MS    200     /* 心跳周期 5Hz */
 #define COM_WP_BURST        3       /* 航迹帧每轮连发次数 */
 
@@ -61,7 +81,7 @@ typedef struct {
 typedef enum {
     COM_OK = 0,
     COM_E_HEADER,     /* 帧头不是 A5 DA */
-    COM_E_LEN,        /* len != 74 */
+    COM_E_LEN,        /* len != 208 */
     COM_E_CHECKSUM,   /* 校验失败 */
     COM_E_TYPE        /* frame_type 非法 */
 } com_err;
@@ -76,7 +96,8 @@ typedef struct {
 typedef struct {
     uint32_t ts_ms;
     uint16_t speed_cms;
-    com_vec3f wp[COM_WP_COUNT];
+    int      n;                       /* 有效点数 1..COM_WP_MAX */
+    com_vec3f wp[COM_WP_MAX];         /* 只用前 n 个，其余不参与编码 */
 } com_waypoints;
 
 typedef struct {
@@ -90,8 +111,12 @@ typedef struct {
 void com_pack_heartbeat(uint8_t f[COM_FRAME_LEN], uint32_t ts_ms,
                         uint8_t status, uint16_t seq);
 
+/*
+ * n 为有效点数，超出 0..COM_WP_MAX 会被钳到边界（调用方应先自行拒绝）。
+ * 未用点补 0，但接收侧必须靠 n_pts 判断点数，不能靠补 0 判断结束。
+ */
 void com_pack_waypoints(uint8_t f[COM_FRAME_LEN], uint32_t ts_ms,
-                        uint16_t speed_cms, const com_vec3f wp[COM_WP_COUNT]);
+                        uint16_t speed_cms, const com_vec3f *wp, int n);
 
 /*
  * valid == 0 时内部强制把四角与置信度清零，忽略传入的 box，
@@ -100,7 +125,7 @@ void com_pack_waypoints(uint8_t f[COM_FRAME_LEN], uint32_t ts_ms,
 void com_pack_image(uint8_t f[COM_FRAME_LEN], uint32_t ts_ms,
                     uint8_t valid, uint8_t confidence, const com_box *box);
 
-/* ---- 校验与解析（输入必须是完整 74 字节帧）---- */
+/* ---- 校验与解析（输入必须是完整 208 字节帧）---- */
 com_err com_check(const uint8_t f[COM_FRAME_LEN]);
 const char *com_err_str(com_err e);
 
