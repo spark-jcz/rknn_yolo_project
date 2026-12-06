@@ -100,120 +100,115 @@ enqueue_artifact() {
     queue+=("${artifact}")
 }
 
-# 剔除「依赖凑不齐」的插件。两种情形都算：
-#   ① not found      —— 依赖在系统里根本没有（如 libmms / libsrt）；
-#   ② 跑出闭包       —— 依赖在系统里能解析，但既不在 third_party 也不属于
-#                       系统基线库（如 libcluttergst3 -> libclutter-1.0），
-#                       verify_runtime_closure.sh 会判它「escaped third_party」。
-# 判定口径必须与校验脚本完全一致，否则收集能过、校验照样红。
-#
-# 这些插件都是可选项（GUI / 音视频协议 / 采集设备），本管线只用
-# udpsrc + rtpjitterbuffer + rtph264depay + h264parse + mppvideodec，一个都不碰。
-# 且运行期固定 system 模式（run_yolo.sh 默认，会 unset GST_PLUGIN_*），
-# 闭包里的插件目录压根不参与加载，剔掉对现网零影响；若将来启用 bundled 模式，
-# 缺的插件依赖需要另外补，属独立任务。
+# 判定某个 ELF 的依赖是否「凑不齐」，口径与 verify_runtime_closure.sh 完全一致：
+#   ① not found —— 依赖在系统里根本没有（libmms / libsrt 这类）；
+#   ② 跑出闭包  —— 依赖能解析，但既不在 third_party 也不属系统基线库
+#                  （libcluttergst3 -> /lib/.../libclutter-1.0），verify 判为
+#                  escaped third_party。
+# 两个口径必须一致，否则会出现「收集能过、校验照样红」。
+collect_shortfalls() {
+    local target="$1" line dep libname out=""
+    while IFS= read -r line; do
+        if [[ "${line}" == *'not found'* ]]; then
+            libname="${line%% *}"
+            libname="${libname#"${libname%%[![:space:]]*}"}"
+            out+="未找到 ${libname}；"
+            continue
+        fi
+        if [[ "${line}" =~ =\>[[:space:]]+(/[^[:space:]]+) ]]; then
+            dep="${BASH_REMATCH[1]}"
+        elif [[ "${line}" =~ ^[[:space:]]*(/[^[:space:]]+) ]]; then
+            dep="${BASH_REMATCH[1]}"
+        else
+            continue
+        fi
+        if [[ "${dep}" == "${THIRD_PARTY}/"* ]] || is_system_baseline "${dep}"; then
+            continue
+        fi
+        out+="闭包外 ${dep##*/}；"
+    done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${target}" 2>/dev/null)
+    printf '%s' "${out%?}"
+}
+
+# 剔除依赖凑不齐的插件（GUI / 音视频协议 / 采集设备都是可选项）。本管线只用
+# udpsrc + rtpjitterbuffer + rtph264depay + h264parse + mppvideodec，一个都不碰；
+# 运行期固定 system 模式（run_yolo.sh 默认会 unset GST_PLUGIN_*），闭包里的插件
+# 目录不参与加载，剔掉对现网零影响。单轮执行，收敛交给 prune_unusable。
+PRUNED_PLUGINS=0
 prune_broken_plugins() {
-    local plugin reasons line dep libname count=0 scanned=0
+    local plugin reasons
+    PRUNED_PLUGINS=0
     while IFS= read -r -d '' plugin; do
-        scanned=$((scanned + 1))
-        reasons=""
-        while IFS= read -r line; do
-            if [[ "${line}" == *'not found'* ]]; then
-                libname="${line%% *}"
-                libname="${libname#"${libname%%[![:space:]]*}"}"
-                reasons+="未找到 ${libname}；"
-                continue
-            fi
-            if [[ "${line}" =~ =\>[[:space:]]+(/[^[:space:]]+) ]]; then
-                dep="${BASH_REMATCH[1]}"
-            elif [[ "${line}" =~ ^[[:space:]]*(/[^[:space:]]+) ]]; then
-                dep="${BASH_REMATCH[1]}"
-            else
-                continue
-            fi
-            if [[ "${dep}" == "${THIRD_PARTY}/"* ]]; then
-                continue
-            fi
-            if is_system_baseline "${dep}"; then
-                continue
-            fi
-            reasons+="闭包外 ${dep##*/}；"
-        done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${plugin}" 2>/dev/null)
+        reasons="$(collect_shortfalls "${plugin}")"
         if [[ -z "${reasons}" ]]; then
             continue
         fi
-        echo "[PRUNE] 剔除 $(basename "${plugin}")（${reasons%?}）"
+        echo "[PRUNE] 剔除插件 $(basename "${plugin}")（${reasons}）"
         rm -f "${plugin}"
-        count=$((count + 1))
+        PRUNED_PLUGINS=$((PRUNED_PLUGINS + 1))
     done < <(find "${RUNTIME_PLUGINS}" -type f -name '*.so' -print0 2>/dev/null)
-    echo "[PRUNE] 扫描 ${RUNTIME_PLUGINS}：找到 ${scanned} 个插件，剔除 ${count} 个（依赖无法随闭包携带）"
+    return 0
 }
 
-# 闭包库里也有同类残留：早期收集把某个库拷了进来，但它的依赖当时是 not found
-# 被跳过，于是库里躺着一个永远加载不起来的孤儿（如 libgupnp-igd-1.0，唯一用到
-# 它的 libgstwebrtc 插件已被剔除）。这里清掉「自身依赖凑不齐」的库，并顺手删
-# 掉因此变成悬空的 soname 符号链接。
+# 闭包库里也有同类残留：早期收集把某个库拷了进来，但依赖当时 not found 被跳过，
+# 于是库里躺着一个永远加载不起来的孤儿（libgupnp-igd-1.0，唯一用到它的
+# libgstwebrtc 插件已被剔除）；删掉它又会让依赖它的 libnice 跟着凑不齐。单轮只能
+# 前进一步，所以由 prune_unusable 反复跑到稳定。
 #
-# 判定与 verify 一致：依赖 not found，或依赖跑到闭包外，都算凑不齐。删掉一个库
-# 会让依赖它的库也跟着凑不齐（libgupnp-igd → libnice → …），所以必须循环到
-# 稳定为止，否则每轮只会前进一步。
-#
-# 安全闸：先算出 BINARY 的完整依赖闭包，凡是其中的库一律不删；真出现核心库
-# 依赖不完整，直接报错退出，等人来处理（那意味着收集本身有缺口，删库只会把
-# 问题埋得更深）。
+# 安全闸：先算出产物的完整依赖闭包，其中的库一律不删；真出现核心库依赖不完整就
+# 报错退出 —— 那说明收集本身有缺口，删库只会把问题埋得更深。
+PRUNED_LIBS=0
 prune_unusable_libs() {
-    local binary_closure lib reasons line dep libname removed=0 pass=0 total=0
-    binary_closure="$(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${BINARY}" 2>/dev/null \
-        | awk '/=> \/[^ ]+/ { print $3 } /^\// { print $1 }')"
-
-    while :; do
-        removed=0
-        while IFS= read -r -d '' lib; do
-            reasons=""
-            while IFS= read -r line; do
-                if [[ "${line}" == *'not found'* ]]; then
-                    libname="${line%% *}"
-                    libname="${libname#"${libname%%[![:space:]]*}"}"
-                    reasons+="未找到 ${libname}；"
-                    continue
-                fi
-                if [[ "${line}" =~ =\>[[:space:]]+(/[^[:space:]]+) ]]; then
-                    dep="${BASH_REMATCH[1]}"
-                elif [[ "${line}" =~ ^[[:space:]]*(/[^[:space:]]+) ]]; then
-                    dep="${BASH_REMATCH[1]}"
-                else
-                    continue
-                fi
-                if [[ "${dep}" == "${THIRD_PARTY}/"* ]]; then
-                    continue
-                fi
-                if is_system_baseline "${dep}"; then
-                    continue
-                fi
-                reasons+="闭包外 ${dep##*/}；"
-            done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${lib}" 2>/dev/null)
-            if [[ -z "${reasons}" ]]; then
-                continue
-            fi
-            if printf '%s\n' "${binary_closure}" | grep -Fxq "${lib}"; then
-                echo "Error: 核心库依赖不完整，不得删除：$(basename "${lib}")（${reasons%?}）" >&2
-                return 1
-            fi
-            echo "[PRUNE] 剔除不可用库 $(basename "${lib}")（${reasons%?}）"
-            rm -f "${lib}"
-            removed=$((removed + 1))
-        done < <(find "${RUNTIME_DIR}" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
-        total=$((total + removed))
-        pass=$((pass + 1))
-        if [[ "${removed}" -eq 0 ]]; then
-            break
+    local lib reasons dangling binary_closure="" artifact_binary
+    PRUNED_LIBS=0
+    for artifact_binary in "${BINARY}" "${PROJECT_ROOT}/build/capture_images"; do
+        if [[ ! -x "${artifact_binary}" ]]; then
+            continue
         fi
-        find "${RUNTIME_DIR}" -maxdepth 1 -xtype l -print 2>/dev/null | while IFS= read -r dangling; do
+        binary_closure+="$(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${artifact_binary}" 2>/dev/null \
+            | awk '/=> \/[^ ]+/ { print $3 } /^\// { print $1 }')"$'\n'
+    done
+    while IFS= read -r -d '' lib; do
+        reasons="$(collect_shortfalls "${lib}")"
+        if [[ -z "${reasons}" ]]; then
+            continue
+        fi
+        if printf '%s\n' "${binary_closure}" | grep -Fxq "${lib}"; then
+            echo "Error: 核心库依赖不完整，不得删除：$(basename "${lib}")（${reasons}）" >&2
+            return 1
+        fi
+        echo "[PRUNE] 剔除不可用库 $(basename "${lib}")（${reasons}）"
+        rm -f "${lib}"
+        PRUNED_LIBS=$((PRUNED_LIBS + 1))
+    done < <(find "${RUNTIME_DIR}" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
+    if [[ "${PRUNED_LIBS}" -gt 0 ]]; then
+        while IFS= read -r -d '' dangling; do
             echo "[PRUNE] 移除悬空链接 $(basename "${dangling}")"
             rm -f "${dangling}"
-        done
+        done < <(find "${RUNTIME_DIR}" -maxdepth 1 -xtype l -print0 2>/dev/null)
+    fi
+    return 0
+}
+
+# 插件与库互相影响（删库可能让插件凑不齐，剔插件可能让库变孤儿），两边的判定都
+# 只看「依赖能否在闭包内解析」，所以反复跑到两边都不再变化为止。
+prune_unusable() {
+    local round=0 plugins=0 libs=0
+    while :; do
+        round=$((round + 1))
+        prune_broken_plugins
+        prune_unusable_libs
+        plugins=$((plugins + PRUNED_PLUGINS))
+        libs=$((libs + PRUNED_LIBS))
+        if [[ "${PRUNED_PLUGINS}" -eq 0 && "${PRUNED_LIBS}" -eq 0 ]]; then
+            break
+        fi
+        if [[ "${round}" -ge 10 ]]; then
+            echo "Error: 依赖清理 10 轮仍未收敛（可能有循环依赖），停下人工确认" >&2
+            exit 1
+        fi
     done
-    echo "[PRUNE] 不可用库清理：${pass} 轮，共剔除 ${total} 个"
+    echo "[PRUNE] 收敛：${round} 轮，剔除插件 ${plugins} 个、不可用库 ${libs} 个"
 }
 
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin"
@@ -244,10 +239,9 @@ while (( ${#queue[@]} > 0 )); do
 done
 
 # 必须在依赖复制完成之后再剔除：否则某个依赖本会被别的 artifact 补进闭包，
-# 插件却因先扫描而被误删。此处的判断口径与 verify_runtime_closure.sh 一致，
+# 插件却因先扫描而被误删。收敛后的判定口径与 verify_runtime_closure.sh 一致，
 # 所以剔完即可通过校验。
-prune_broken_plugins
-prune_unusable_libs
+prune_unusable
 
 (
     cd "${THIRD_PARTY}/runtime"
