@@ -100,30 +100,54 @@ enqueue_artifact() {
     queue+=("${artifact}")
 }
 
-# 依赖解析不到的插件留着没有意义：GStreamer 扫描时 dlopen 失败、直接跳过，
-# 只会让启动日志变脏；同时它会让 verify_runtime_closure.sh 判定闭包不完整。
-# 根因是 enqueue_dependencies 只收集「解析成功」的依赖，`=> not found` 被跳过，
-# 于是插件本体留在包里、依赖永远补不上。这里在收集前先剔干净，不需要维护
-# 插件名单 —— 将来若把系统插件目录整体拷进来，这段也会自动清理。
+# 剔除「依赖凑不齐」的插件。两种情形都算：
+#   ① not found      —— 依赖在系统里根本没有（如 libmms / libsrt）；
+#   ② 跑出闭包       —— 依赖在系统里能解析，但既不在 third_party 也不属于
+#                       系统基线库（如 libcluttergst3 -> libclutter-1.0），
+#                       verify_runtime_closure.sh 会判它「escaped third_party」。
+# 判定口径必须与校验脚本完全一致，否则收集能过、校验照样红。
+#
+# 这些插件都是可选项（GUI / 音视频协议 / 采集设备），本管线只用
+# udpsrc + rtpjitterbuffer + rtph264depay + h264parse + mppvideodec，一个都不碰。
+# 且运行期固定 system 模式（run_yolo.sh 默认，会 unset GST_PLUGIN_*），
+# 闭包里的插件目录压根不参与加载，剔掉对现网零影响；若将来启用 bundled 模式，
+# 缺的插件依赖需要另外补，属独立任务。
 prune_broken_plugins() {
-    local plugin missing count=0 scanned=0
+    local plugin reasons line dep count=0 scanned=0
     while IFS= read -r -d '' plugin; do
         scanned=$((scanned + 1))
-        missing="$(
-            LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${plugin}" 2>/dev/null \
-                | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' '
-        )"
-        missing="${missing% }"
-        [[ -n "${missing}" ]] || continue
-        echo "[PRUNE] 剔除 $(basename "${plugin}")（缺：${missing}）"
+        reasons=""
+        while IFS= read -r line; do
+            if [[ "${line}" == *'not found'* ]]; then
+                reasons+="未找到 ${line%% *}；"
+                continue
+            fi
+            if [[ "${line}" =~ =\>[[:space:]]+(/[^[:space:]]+) ]]; then
+                dep="${BASH_REMATCH[1]}"
+            elif [[ "${line}" =~ ^[[:space:]]*(/[^[:space:]]+) ]]; then
+                dep="${BASH_REMATCH[1]}"
+            else
+                continue
+            fi
+            if [[ "${dep}" == "${THIRD_PARTY}/"* ]]; then
+                continue
+            fi
+            if is_system_baseline "${dep}"; then
+                continue
+            fi
+            reasons+="闭包外 ${dep##*/}；"
+        done < <(LD_LIBRARY_PATH="${BUNDLED_LOADER_PATH}" LC_ALL=C ldd "${plugin}" 2>/dev/null)
+        if [[ -z "${reasons}" ]]; then
+            continue
+        fi
+        echo "[PRUNE] 剔除 $(basename "${plugin}")（${reasons%?}）"
         rm -f "${plugin}"
         count=$((count + 1))
     done < <(find "${RUNTIME_PLUGINS}" -type f -name '*.so' -print0 2>/dev/null)
-    echo "[PRUNE] 扫描 ${RUNTIME_PLUGINS}：找到 ${scanned} 个插件，剔除 ${count} 个（可选依赖未随闭包携带）"
+    echo "[PRUNE] 扫描 ${RUNTIME_PLUGINS}：找到 ${scanned} 个插件，剔除 ${count} 个（依赖无法随闭包携带）"
 }
 
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin"
-prune_broken_plugins
 declare -A visited=() queued=()
 queue=()
 enqueue_artifact "${BINARY}"
@@ -149,6 +173,11 @@ while (( ${#queue[@]} > 0 )); do
     visited["${artifact}"]=1
     enqueue_dependencies "${artifact}"
 done
+
+# 必须在依赖复制完成之后再剔除：否则某个依赖本会被别的 artifact 补进闭包，
+# 插件却因先扫描而被误删。此处的判断口径与 verify_runtime_closure.sh 一致，
+# 所以剔完即可通过校验。
+prune_broken_plugins
 
 (
     cd "${THIRD_PARTY}/runtime"
