@@ -6,6 +6,9 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BINARY="${PROJECT_ROOT}/build/rknn_yolo_detector"
 THIRD_PARTY="${PROJECT_ROOT}/third_party"
 RUNTIME_DIR="${THIRD_PARTY}/runtime/aarch64"
+# 插件不在 runtime/aarch64 之下，而是 runtime/plugins/<体系>/，与 run_yolo.sh 的
+# BUNDLED_PLUGINS（${RUNTIME_ROOT}/plugins/gstreamer-1.0）一致。
+RUNTIME_PLUGINS="${THIRD_PARTY}/runtime/plugins"
 BUNDLED_LOADER_PATH="${THIRD_PARTY}/opencv/lib/aarch64:${THIRD_PARTY}/rknn/runtime/Linux/librknn_api/aarch64:${RUNTIME_DIR}"
 
 if [[ "$(uname -m)" != "aarch64" ]]; then
@@ -110,7 +113,7 @@ prune_broken_plugins() {
         echo "[PRUNE] 剔除 $(basename "${plugin}")（缺：${missing}）"
         rm -f "${plugin}"
         count=$((count + 1))
-    done < <(find "${RUNTIME_DIR}/plugins" -type f -name '*.so' -print0 2>/dev/null)
+    done < <(find "${RUNTIME_PLUGINS}" -type f -name '*.so' -print0 2>/dev/null)
     echo "[PRUNE] 共剔除 ${count} 个插件（可选依赖未随闭包携带）"
 }
 
@@ -122,6 +125,10 @@ enqueue_artifact "${BINARY}"
 while IFS= read -r -d '' library; do
     enqueue_artifact "${library}"
 done < <(find "${THIRD_PARTY}/opencv/lib/aarch64" "${THIRD_PARTY}/rknn" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+# 已知缺口（刻意保留现状）：本行扫描的 ${RUNTIME_DIR}/plugins 并不是真实插件
+# 目录（真实位置是 ${RUNTIME_PLUGINS}），因此插件的依赖不会被收集。当前运行期
+# 固定 system 模式（run_yolo.sh 默认），影响为零；将来若启用 bundled 模式，
+# 需要把这里改成 ${RUNTIME_PLUGINS} 并处理依赖同名冲突，属独立任务。
 while IFS= read -r -d '' plugin_or_tool; do
     enqueue_artifact "${plugin_or_tool}"
 done < <(find "${RUNTIME_DIR}/plugins" "${RUNTIME_DIR}/bin" -type f \( -name '*.so' -o -name '*.so.*' -o -name 'gst-plugin-scanner' \) -print0)
