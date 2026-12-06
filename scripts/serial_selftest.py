@@ -5,7 +5,7 @@
 不需要飞控、不需要 USB-TTL、不需要串口助手。脚本先建一对 pty，
 把它从端软链成 <临时目录>/ttyV0，再在临时目录里放一份改过
 serial_port 的配置，然后启动检测器；检测器以为自己写的是真实串口，
-脚本从主端把字节流读出来，按 74 字节协议逐帧校验、统计。
+脚本从主端把字节流读出来，按 208 字节协议逐帧校验、统计。
 
 原 detector_config.txt 不会被修改（临时目录是全新的，models 用软链指回项目）。
 
@@ -29,7 +29,7 @@ import tempfile
 import time
 import tty
 
-FRAME_LEN = 74
+FRAME_LEN = 208   # 协议 v1.2：三类帧统一 208 字节（v1.1 为 74）
 TYPE_HEARTBEAT = 0x01
 TYPE_WAYPOINT = 0x02
 TYPE_IMAGE = 0x03
@@ -72,7 +72,7 @@ def split_frames(buf):
         if n - i < FRAME_LEN:
             break
         cand = buf[i:i + FRAME_LEN]
-        if cand[2] == 0x4A and cand[3] == 0x00 and (sum(cand) & 0xFF) == 0:
+        if u16(cand, 2) == FRAME_LEN and (sum(cand) & 0xFF) == 0:
             frames.append(cand)
             i += FRAME_LEN
         else:
@@ -396,7 +396,7 @@ def report(stats, duration):
     print("=" * 62)
     print("总帧数 %d，统计时长 %.1fs" % (total, duration))
     print("  0x01 心跳 %d 帧" % stats.count[TYPE_HEARTBEAT])
-    print("  0x02 航迹 %d 帧（E 包接入前应为 0）" % stats.count[TYPE_WAYPOINT])
+    print("  0x02 航迹 %d 帧（联调时由 send_waypoints.py 触发）" % stats.count[TYPE_WAYPOINT])
     print("  0x03 图像 %d 帧" % stats.count[TYPE_IMAGE])
     if len(stats.img_ts) >= 2:
         cover = (stats.img_ts[-1] - stats.img_ts[0]) / 1000.0

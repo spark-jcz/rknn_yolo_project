@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""串口抓包解码：从真实 ttyS 读取 74 字节协议帧，逐帧校验并解码。
+"""串口抓包解码：从真实 ttyS 读取 208 字节协议帧，逐帧校验并解码。
 
 检测器只写不读，所以本脚本另开一个 fd 读同一个端口不会干扰它。
 
@@ -15,7 +15,8 @@ import struct
 import sys
 import time
 
-FRAME_LEN = 74
+FRAME_LEN = 208     # 协议 v1.2：三类帧统一 208 字节（v1.1 为 74）
+WP_MAX = 16         # 单帧最多航迹点
 MAGIC = b"\xA5\xDA"
 TYPE_HEARTBEAT = 0x01
 TYPE_WAYPOINT = 0x02
@@ -88,7 +89,7 @@ def restore_port(fd, orig):
 
 
 def checksum_ok(f):
-    # 协议 v1.1：整帧 74 字节累加，低 8 位为 0
+    # 协议 v1.2：整帧 208 字节累加，低 8 位为 0
     return (sum(f) & 0xFF) == 0
 
 
@@ -102,11 +103,17 @@ def decode(f):
         return ("心跳", "ts=%-7d status=%s seq=%d" % (ts, status_text(st), seq), f[11:13] + f[13:15])
     if ftype == TYPE_WAYPOINT:
         speed = struct.unpack_from("<H", f, 11)[0]
-        pts = struct.unpack_from("<15f", f, 13)
-        desc = "speed=%-4d cm/s" % speed
-        for i in range(5):
-            desc += " wp%d=(%.1f,%.1f,%.1f)" % (i, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])
-        return ("航迹", "ts=%-7d %s" % (ts, desc), f[11:73])
+        n_pts = f[13]
+        desc = "speed=%-4d cm/s n=%d" % (speed, n_pts)
+        if 1 <= n_pts <= WP_MAX:
+            pts = struct.unpack_from("<%df" % (3 * n_pts), f, 14)
+            for i in range(n_pts):
+                desc += " wp%d=(%.1f,%.1f,%.1f)" % (
+                    i, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])
+        else:
+            desc += "（点数越界，不解析坐标）"
+        # 判重范围随点数收放：补 0 区不参与，否则点数变了也可能被判成同一份
+        return ("航迹", "ts=%-7d %s" % (ts, desc), bytes(f[11:14 + 12 * WP_MAX]))
     if ftype == TYPE_IMAGE:
         valid = f[11]
         conf = f[12]
@@ -173,7 +180,7 @@ def split_chunk(buf, chunk, stats):
         if len(buf) < FRAME_LEN:
             return
         cand = bytes(buf[:FRAME_LEN])
-        # len 字段是整帧长度（74），不是 payload 长度
+        # len 字段是整帧长度（208），不是 payload 长度
         if struct.unpack_from("<H", cand, 2)[0] != FRAME_LEN:
             stats.bad += 1
             del buf[:1]

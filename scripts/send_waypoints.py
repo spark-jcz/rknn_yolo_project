@@ -12,7 +12,9 @@
 用法：
   python3 scripts/send_waypoints.py                  # 发一份标准 5 点航迹
   python3 scripts/send_waypoints.py --speed 1.5      # 改速度（m/s）
-  python3 scripts/send_waypoints.py --points 3       # 只给 3 点，验证被拒绝
+  python3 scripts/send_waypoints.py --points 3       # 3 点（合法：飞完 3 点悬停）
+  python3 scripts/send_waypoints.py --points 16      # 上限 16 点
+  python3 scripts/send_waypoints.py --points 17      # 超限，验证整份被拒绝
   python3 scripts/send_waypoints.py --bad-json       # 发残缺 JSON
   python3 scripts/send_waypoints.py --hold 30        # 每 2 秒重发，持续 30 秒
   python3 scripts/send_waypoints.py --type 0x07      # 非航迹报文，验证被忽略
@@ -59,7 +61,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="检测器地址")
     ap.add_argument("--port", type=int, default=5005, help="检测器 UDP 端口")
     ap.add_argument("--speed", type=float, default=2.0, help="速度 m/s，缺省 2.0")
-    ap.add_argument("--points", type=int, default=5, help="航迹点数，协议要求 5")
+    ap.add_argument("--points", type=int, default=5,
+                    help="航迹点数，合法范围 1-16；超限会被检测器整份拒绝")
     ap.add_argument("--hold", type=float, default=0.0,
                     help="持续发送的秒数；0 表示按 --count 发完即止")
     ap.add_argument("--count", type=int, default=1, help="不设 --hold 时的发送次数")
