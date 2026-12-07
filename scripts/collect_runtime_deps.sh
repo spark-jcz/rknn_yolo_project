@@ -128,6 +128,10 @@ collect_shortfalls() {
         else
             continue
         fi
+        # ldd 打印的是 DT_RPATH 展开后的路径，会带上 $ORIGIN 引入的 ".."，
+        # 例如 build/../third_party/opencv/... 。必须先规范化再比前缀，否则
+        # 闭包内的库会被判成「跑出闭包」而误删。
+        dep="$(readlink -f "${dep}" 2>/dev/null || printf '%s' "${dep}")"
         if [[ "${dep}" == "${THIRD_PARTY}/"* ]] || is_system_baseline "${dep}"; then
             continue
         fi
