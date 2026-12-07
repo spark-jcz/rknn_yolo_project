@@ -34,7 +34,8 @@ ldd_bundle() {
 is_system_baseline() {
     case "$(basename "$1")" in
         ld-linux-aarch64.so.1*|libc.so.6*|libm.so.6*|libpthread.so.0*|libdl.so.2*|\
-librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*)
+librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*|\
+libselinux.so.1*)
             return 0 ;;
         *)
             return 1 ;;
@@ -89,7 +90,8 @@ check_ldd_closure "${BINARY}"
 # 这条校验是最后一道闸：打完包才发现 GLIBCXX 缺失，排查成本太高。
 baseline_hits="$(find "${THIRD_PARTY}" \( -type f -o -type l \) \
     \( -name 'libstdc++.so.6*' -o -name 'libgcc_s.so.1*' \
-       -o -name 'libc.so.6*' -o -name 'ld-linux-aarch64.so.1*' \) \
+       -o -name 'libc.so.6*' -o -name 'ld-linux-aarch64.so.1*' \
+       -o -name 'libselinux.so.1*' \) \
     ! -name '*.bundled' -print)"
 if [[ -n "${baseline_hits}" ]]; then
     echo "Error: 系统基线库不得打进闭包（必须跟随目标系统版本）：" >&2

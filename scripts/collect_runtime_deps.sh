@@ -26,7 +26,8 @@ fi
 is_system_baseline() {
     case "$(basename "$1")" in
         ld-linux-aarch64.so.1*|libc.so.6*|libm.so.6*|libpthread.so.0*|libdl.so.2*|\
-librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*)
+librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*|\
+libselinux.so.1*)
             return 0 ;;
         *)
             return 1 ;;
@@ -35,11 +36,16 @@ librt.so.1*|libresolv.so.2*|libutil.so.1*|libstdc++.so.6*|libgcc_s.so.1*)
 
 # 兜底校验：老版本脚本收集出来的闭包可能已经含基线库，这里必须拦住，
 # 否则打完包在板上跑起来就是 GLIBCXX 缺失，且很难联想到是闭包的问题。
+#
+# libselinux 同理：它属于系统安全组件，闭包内那份的版本节点（.gnu.version_d）
+# 常常是空的，ld 解析 libgio 的 fgetfilecon_raw@LIBSELINUX_1.0 时会直接
+# undefined reference，编译都过不去。必须留在系统侧。
 check_baseline_not_bundled() {
     local hits
     hits="$(find "${RUNTIME_DIR}" -maxdepth 1 \( -type f -o -type l \) \
         \( -name 'libstdc++.so.6*' -o -name 'libgcc_s.so.1*' \
-           -o -name 'libc.so.6*' -o -name 'ld-linux-aarch64.so.1*' \) \
+           -o -name 'libc.so.6*' -o -name 'ld-linux-aarch64.so.1*' \
+           -o -name 'libselinux.so.1*' \) \
         ! -name '*.bundled' -print)"
     if [[ -n "${hits}" ]]; then
         echo "Error: 系统基线库不得进闭包（必须跟随目标系统版本）：" >&2
