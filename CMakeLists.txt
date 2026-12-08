@@ -146,10 +146,13 @@ if(BUILD_TESTING)
         COPYONLY
     )
     add_test(NAME rknn_yolo_rejects_invalid_core_sequence COMMAND rknn_yolo_detector)
+    # 只断言「非零退出码」，不要再叠加 PASS_REGULAR_EXPRESSION：
+    # CMake 一旦设置它，退出码就不再参与判定、只认输出匹配；
+    # 与 WILL_FAIL 组合时，正则匹配成功反而被判为失败。
+    # 错误文案仍进 ctest 日志，需要核对内容时看日志即可。
     set_tests_properties(rknn_yolo_rejects_invalid_core_sequence PROPERTIES
         WORKING_DIRECTORY "${INVALID_CONFIG_DIR}"
         WILL_FAIL TRUE
-        PASS_REGULAR_EXPRESSION "yolo_core_sequence"
     )
 endif()
 

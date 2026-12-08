@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# 外部工具（readelf/ldd/sort）的输出必须固定为英文：非英文 locale 下
+# readelf 会打印「系统架构: AArch64」，任何按 'Machine:' 匹配的判定都会误判。
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -50,7 +53,9 @@ CLOSURE_WARNINGS=0
 
 check_aarch64() {
     local artifact="$1"
-    if ! readelf -h "${artifact}" | grep -q 'Machine:.*AArch64'; then
+    # 不匹配 'Machine:' 前缀：该前缀仅存在于英文输出。只认架构名本身，
+    # 这样无论 locale 是否被外部覆盖都成立。
+    if ! readelf -h "${artifact}" 2>/dev/null | grep -q 'AArch64'; then
         echo "Error: not an AArch64 ELF artifact: ${artifact}" >&2
         return 1
     fi

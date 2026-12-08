@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# 外部工具（readelf/ldd/file/sort）的输出必须固定为英文：非英文 locale 下
+# readelf 会打印「系统架构: AArch64」，按英文关键字匹配的判定会误判。
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
