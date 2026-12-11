@@ -15,6 +15,10 @@
 /captured_images/*
 !/captured_images/.gitkeep
 
+# ---- 现场抓包（串口调试助手导出的原始字节流，体积大且一次性）----
+/scripts/rec.txt
+/rec*.txt
+
 # ---- 编辑器 / 系统垃圾 ----
 *.swp
 *.swo

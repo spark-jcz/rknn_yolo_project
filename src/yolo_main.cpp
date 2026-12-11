@@ -96,9 +96,8 @@ struct RuntimeParams {
     int64_t stream_exit_ms = 60 * 1000;
     // 航迹帧（0x02）UDP 接收端口
     uint16_t wp_udp_port = 5005;
-    // 航迹内容不变时的强制重发周期。总控机只在航迹变更时下发，但这个窗口保证
-    // 飞控重启后仍能重新装订，不必等下一次航迹更新。
-    int64_t wp_repeat_ms = 10 * 1000;
+    // 航迹发送策略自 v1.2 起固定为「纯事件触发」：首次装订发 1 帧、内容变化发 1 帧，
+    // 其余情况不发，因此不再有重发周期参数（wp_repeat_ms 仅作兼容解析后忽略）。
 };
 RuntimeParams g_rt;
 
@@ -335,7 +334,7 @@ int main(int argc, char** argv) {
               << " stream_timeout_sec=" << g_rt.stream_timeout_sec
               << " stream_exit_ms=" << g_rt.stream_exit_ms
               << " wp_udp_port=" << g_rt.wp_udp_port
-              << " wp_repeat_ms=" << g_rt.wp_repeat_ms
+              << " wp_send=event-only"
               << " no_show=" << (no_show ? 1 : 0)
               << " debug=" << (model_config.debug ? 1 : 0)
               << std::endl;
@@ -718,8 +717,11 @@ bool readConfig(ModelConfig& model_config,
             if (!parseConfigInt64(key, value, 1.0, 65535.0, port)) return false;
             g_rt.wp_udp_port = static_cast<uint16_t>(port);
         } else if (key == "wp_repeat_ms") {
-            // 低于 1 秒会让 200ms 的 poll 循环几乎每轮都重发，直接把串口灌满
-            if (!parseConfigInt64(key, value, 1000.0, 86400000.0, g_rt.wp_repeat_ms)) return false;
+            // v1.2 起废弃：航迹改成纯事件触发（首次装订 + 内容变化各发 1 帧），
+            // 不再有「内容未变也每 N 秒重发」的窗口。保留分支只为兼容板上
+            // 已有的 detector_config.txt —— 否则会命中「未知配置项」直接启动失败。
+            std::cerr << "[CONFIG] wp_repeat_ms 已废弃（航迹改为事件触发，不重发），忽略该项"
+                      << std::endl;
         } else if (key == "serial_interval") {
             // v1.1 起废弃：帧按固定节拍发送，不再有「字符间隔」概念。
             // 保留分支只为兼容板上可能残留的旧配置副本 —— 否则会命中
@@ -842,6 +844,13 @@ void printYoloDebugFrame(uint64_t frame_id,
                          uint64_t result_drops,
                          const cv::Mat& frame,
                          const std::vector<DetectionResult>& results) {
+    // 下面 4 个量此刻只做统计、未进调试输出，但接口要保留给后续打印用，
+    // 显式标注已使用，避免 -Wunused-parameter 每轮编译刷 4 行噪音。
+    (void)infer_ms;
+    (void)capture_ms;
+    (void)input_drops;
+    (void)result_drops;
+
     // 视场中心作为坐标原点
     const double cx_origin = frame.cols / 2.0;
     const double cy_origin = frame.rows / 2.0;
@@ -1201,7 +1210,8 @@ void heartbeatLoop(std::atomic<bool>& stop_flag) {
     }
 }
 
-// 持锁连发 COM_WP_BURST 帧 0x02，整段持锁保证中间不插入图像帧
+// 事件触发时写 COM_WP_BURST 帧 0x02（=1）：整段持锁写，保证中间不插入图像帧。
+// 只在「首次装订」与「航迹内容变化」两种事件下调用，不做周期重发、不做补发。
 void sendWaypointBurst(uint16_t speed_cms, const com_vec3f* wp, int n_wp) {
     if (g_serial_fd < 0) {
         return;
@@ -1219,17 +1229,15 @@ void sendWaypointBurst(uint16_t speed_cms, const com_vec3f* wp, int n_wp) {
     g_wp_sent.fetch_add(COM_WP_BURST);
 }
 
-// 航迹发出的唯一出口：发送、刷新重发窗口基准、打日志三件事绑死在一起。
-// 收报侧和 poll 侧原先各写一份，措辞与状态更新很容易再次分叉。
-// reason 只用两个固定字面量，保证 `grep 到期重发` 两条路径都能命中；
-// trigger 区分本次是「收到报文触发」还是「200ms 轮询发现窗口到期」。
+// 航迹发出的唯一出口：发送、打日志两件事绑死在一起，避免以后再加一条发送路径时
+// 措辞与统计分叉。reason 用两个固定字面量，「首次装订」= 起飞装订那一次，
+// 「航迹更新」= 内容变化那一次，现场 grep 这两个词就能数清到底发了几次。
 // 点数进日志：现场只看 n= 就能判断总控机实际发了几段，不必抓包。
 void emitWaypoint(const char* reason, const char* trigger, uint16_t speed_cms,
-                  const com_vec3f* wp, int n_wp, int64_t& last_send_ms) {
+                  const com_vec3f* wp, int n_wp) {
     sendWaypointBurst(speed_cms, wp, n_wp);
-    last_send_ms = nowSteadyMs();
     std::cout << "[WP] t=" << (nowMs() / 1000.0) << "s " << reason
-              << "，连发 " << COM_WP_BURST << " 帧（n=" << n_wp << "/" << COM_WP_MAX
+              << "，发送 " << COM_WP_BURST << " 帧（n=" << n_wp << "/" << COM_WP_MAX
               << "）| speed=" << speed_cms
               << " cm/s | wp0=(" << wp[0].x << "," << wp[0].y << "," << wp[0].z
               << ") wp" << (n_wp - 1) << "=(" << wp[n_wp - 1].x << ","
@@ -1258,22 +1266,17 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
         return;
     }
     std::cout << "[WP] 航迹接收已就绪：udp://0.0.0.0:" << g_rt.wp_udp_port
-              << "（内容不变时每 " << (g_rt.wp_repeat_ms / 1000) << " 秒重发）" << std::endl;
+              << "（首次收到装订一次、内容变化再发一次，其余情况不发送）" << std::endl;
 
     uint64_t last_hash = 0;
     bool have_hash = false;
-    int64_t last_send_ms = 0;
-    uint16_t speed_cms = 0;
-    com_vec3f wp[COM_WP_MAX] = {};
-    int n_wp = 0;            // 当前装订的点数，1..COM_WP_MAX
-    bool have_wp = false;
     int odd_type_pkts = 0;   // 非航迹报文才节流：第 1、21、41… 条打印
 
     while (!stop_flag.load()) {
         pollfd pfd{};
         pfd.fd = sock;
         pfd.events = POLLIN;
-        // 200ms 一跳：既能及时收报文，又让 10 秒窗的精度足够（±200ms）
+        // 200ms 一跳：只用来及时收报文，不再有重发窗口需要对齐
         const int pr = ::poll(&pfd, 1, 200);
         if (pr < 0) {
             if (errno == EINTR) {
@@ -1343,30 +1346,24 @@ void waypointLoop(std::atomic<bool>& stop_flag) {
                                             static_cast<size_t>(jw.n_wp) * COM_WP_BYTES;
                         const uint64_t h = fnv1a64(&probe[COM_WP_OFF_SPEED], hlen);
 
-                        const int64_t now = nowSteadyMs();
-                        const bool changed = !have_hash || h != last_hash;
-                        if (!changed && now - last_send_ms < g_rt.wp_repeat_ms) {
-                            continue;   // 内容没变且窗口内，不重复占用串口
+                        // 首次收到 = 起飞装订（总控机在起飞前才下发第一份航迹）；
+                        // 之后只有内容变化才发。相同内容一律不占用串口，
+                        // 既不发第二遍，也不因「到期」而重发。
+                        const bool first_time = !have_hash;
+                        if (!first_time && h == last_hash) {
+                            continue;
                         }
 
                         last_hash = h;
                         have_hash = true;
-                        speed_cms = sc;
-                        std::memcpy(wp, tmp, sizeof(wp));
-                        n_wp = jw.n_wp;
-                        have_wp = true;
 
-                        emitWaypoint(changed ? "航迹更新" : "内容未变，到期重发",
-                                     "rx", sc, tmp, jw.n_wp, last_send_ms);
+                        emitWaypoint(first_time ? "首次装订" : "航迹更新",
+                                     "rx", sc, tmp, jw.n_wp);
                     }
                 }
             }
         }
 
-        // 重发窗口：总控机不再下发时也要周期性重发，飞控重启后才能重新装订
-        if (have_wp && nowSteadyMs() - last_send_ms >= g_rt.wp_repeat_ms) {
-            emitWaypoint("内容未变，到期重发", "poll", speed_cms, wp, n_wp, last_send_ms);
-        }
     }
 
     ::close(sock);
