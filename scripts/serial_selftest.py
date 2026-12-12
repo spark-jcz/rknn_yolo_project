@@ -409,21 +409,41 @@ def report(stats, duration):
 
     results = []
 
-    # 心跳频率
+    # 心跳是「空闲填充」：有目标时让位给 0x03，所以不能再拿 hb/时长 当 5Hz 判据。
+    # 有目标的段只用两条硬要求：① 心跳不能被挤密（间隔不短于 190ms）
+    # ② seq 必须连续（暂停期间不自增，恢复后 = 停止前 +1）。
     hb = stats.count[TYPE_HEARTBEAT]
-    if hb >= 2 and duration > 0:
+    has_target = stats.img_valid > 0
+    if has_target:
+        if stats.hb_gaps:
+            med = sorted(stats.hb_gaps)[len(stats.hb_gaps) // 2]
+            results.append(("心跳让位（有目标）", med >= 190,
+                            "中位间隔 %d ms，共 %d 帧（有效目标帧 %d）"
+                            % (med, hb, stats.img_valid)))
+        else:
+            results.append(("心跳让位（有目标）", True,
+                            "全程 0 帧（有效目标帧 %d），符合预期"
+                            % stats.img_valid))
+    elif hb >= 2 and duration > 0:
         hz = hb / duration
         ok = 4.5 <= hz <= 5.5
         results.append(("心跳 5Hz", ok, "%.2f Hz" % hz))
 
-    # 心跳周期
-    if stats.hb_gaps:
+    # 心跳周期：只有「全程无目标」时间隔才有 200ms 的确定含义
+    if stats.hb_gaps and not has_target:
         gaps = sorted(stats.hb_gaps)
         med = gaps[len(gaps) // 2]
         ok = 190 <= med <= 210
         results.append(("心跳周期 200ms", ok,
                         "中位 %d ms（最小 %d / 最大 %d）"
                         % (med, gaps[0], gaps[-1])))
+
+    # 心跳 seq：必须逐帧 +1。若让位期间也自增，这里会成片报跳号。
+    if len(stats.hb_seq) >= 2:
+        jumps = sum(1 for a, b in zip(stats.hb_seq, stats.hb_seq[1:])
+                    if (b - a) % 65536 != 1)
+        results.append(("心跳 seq 连续", jumps == 0,
+                        "%d 处跳号 / 共 %d 帧" % (jumps, len(stats.hb_seq))))
 
     # 图像频率：以相邻帧 ts 间隔的中位数衡量，不能用「帧数 / 统计时长」。
     # 图像帧只在视频有效时发送，而本地 mp4 播完、RTP 断流都会留下大段空窗；

@@ -407,8 +407,8 @@ int main(int argc, char** argv) {
     g_last_frame_ms.store(nowSteadyMs());   // 从启动就开始计「多久没帧」
     std::thread heartbeat_thread(heartbeatLoop, std::ref(stop_flag));
     std::cout << "[HB] 心跳线程已启动：" << (1000 / COM_HB_PERIOD_MS)
-              << "Hz，status 随视频流实时变化；串口属性每 "
-              << (kSerialCheckMs / 1000) << " 秒自检一次" << std::endl;
+              << "Hz（空闲填充：有目标时让位给 0x03），status 随视频流实时变化；"
+              << "串口属性每 " << (kSerialCheckMs / 1000) << " 秒自检一次" << std::endl;
 
     // 航迹线程与视频链独立：即使视频源没就绪也照常收报、装订航迹
     std::thread waypoint_thread(waypointLoop, std::ref(stop_flag));
@@ -1155,12 +1155,16 @@ com_box toComBox(const DetectionResult& det, int frame_w, int frame_h) {
     return box;
 }
 
-// 心跳线程：唯一职责是按 200ms 周期把 0x01 帧送上串口。
+// 心跳线程：按 200ms 周期把 0x01 帧送上串口，但它是「空闲填充」，不是硬定时。
+// 三类帧的优先级：0x02 航迹（事件，插入）> 0x03 目标框（有目标时 13.8Hz 独占）> 0x01 心跳。
+// 所以只在「没有目标」时才发心跳；一旦 0x03 送出 valid=1，心跳让位，
+// 串口上同一时刻只有一种有信息量的帧，互不挤占。
 // status 每轮重新算，所以飞控看到的位始终反映「此刻」的视觉端状态，
 // 而不是某个线程上一次写进去的陈旧值。
 void heartbeatLoop(std::atomic<bool>& stop_flag) {
     uint8_t frame[COM_FRAME_LEN];
     uint16_t seq = 0;
+    bool hb_muted = false;   // true = 目标框接管中，心跳暂停（只改发送，不改时基）
     int64_t next = nowSteadyMs();
     int64_t next_attr_check = nowSteadyMs() + kSerialCheckMs;
 
@@ -1187,14 +1191,32 @@ void heartbeatLoop(std::atomic<bool>& stop_flag) {
         }
         const uint8_t st = g_status.load();
 
-        com_pack_heartbeat(frame, nowMs(), st, seq++);
+        // 目标框接管判定：直接复用 bit3（它就是 0x03 里 valid=1 的那一拍置上的位），
+        // 不另设「置信度更高」的第二套门限，避免两处判据各说各话。
+        // 暂停期间仍然走时基（见函数末尾），所以恢复时不会补发、也不会打乱 5Hz 节奏。
+        // seq 只在真正发送时自增，因此暂停再恢复后 seq 对飞控是连续的，
+        // 不会被误判成「中间丢了 N 帧心跳」。
+        if ((st & COM_ST_TARGET_PRESENT) != 0) {
+            if (!hb_muted) {
+                hb_muted = true;
+                std::cout << "[HB] 目标框已接管，暂停心跳（串口仅 0x03）" << std::endl;
+            }
+        } else {
+            if (hb_muted) {
+                hb_muted = false;
+                std::cout << "[HB] 目标丢失，恢复心跳 " << (1000 / COM_HB_PERIOD_MS)
+                          << "Hz" << std::endl;
+            }
 
-        if (g_serial_fd >= 0) {
-            std::lock_guard<std::mutex> lock(g_wr_mutex);
-            // 写失败不重试：心跳可丢弃，下一轮 200ms 后自然补上
-            (void)write_all(g_serial_fd, frame, COM_FRAME_LEN);
+            com_pack_heartbeat(frame, nowMs(), st, seq++);
+
+            if (g_serial_fd >= 0) {
+                std::lock_guard<std::mutex> lock(g_wr_mutex);
+                // 写失败不重试：心跳可丢弃，下一轮 200ms 后自然补上
+                (void)write_all(g_serial_fd, frame, COM_FRAME_LEN);
+            }
+            ++g_hb_sent;
         }
-        ++g_hb_sent;
 
         // next 的单位是毫秒，直接加周期即可。
         // 不要写成 COM_HB_PERIOD_MS * 1000 —— 那是 tx_test.c 里微秒变量的写法，
